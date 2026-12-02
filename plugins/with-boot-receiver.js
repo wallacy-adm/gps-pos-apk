@@ -1402,6 +1402,8 @@ public class GpsLocationService extends Service {
         if (!isActiveWindow()) markNightCovered();
         // Heartbeat permanente a cada 30s — garante device online mesmo com tela apagada
         scheduleHeartbeat();
+        // v2.0.27: garante o sync periodico que revive o app apos force-stop (idempotente)
+        SyncKeepAlive.ensure(getApplicationContext());
         // Auto-update: verifica versao nova 5min apos boot (dispositivo ja estavel)
         keepaliveHandler.postDelayed(
             () -> AutoUpdater.checkAndUpdate(getApplicationContext()),
@@ -2293,6 +2295,183 @@ public class GpsLocationService extends Service {
 }
 `;
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v2.0.27 — SyncKeepAlive: revive o app depois de FORCE-STOP (estado "stopped")
+// Alarmes, jobs e BOOT_COMPLETED morrem com o force-stop e so um start explicito de
+// componente reativa o pacote. O sincronizador periodico do sistema (SyncManager,
+// processo do Android, nao do app) continua agendado e, ao disparar, faz bind no
+// SyncService do app -> o Android cria o processo -> MainApplication.onCreate liga o
+// GpsLocationService -> sendBootHeartbeat avisa o painel. Nao usa dados moveis
+// (o sync nao envia nada; so o heartbeat de boot, que o app ja enviava).
+// ─────────────────────────────────────────────────────────────────────────────
+const SYNC_KEEPALIVE_JAVA = `package com.system.posservice;
+
+import android.accounts.Account;
+import android.accounts.AccountManager;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.os.Bundle;
+import android.util.Log;
+
+public class SyncKeepAlive {
+    public static final String ACCOUNT_TYPE = "com.system.posservice.keepalive";
+    public static final String AUTHORITY    = "com.system.posservice.keepalive";
+    private static final String TAG = "SyncKeepAlive";
+    private static final long PERIOD_SECONDS = 900L; // 15 min = minimo do Android
+
+    /** Idempotente. Cria a conta local (sem senha, sem rede) e agenda o sync periodico. */
+    public static void ensure(final Context ctx) {
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            try {
+                AccountManager am = AccountManager.get(app);
+                Account[] accs = am.getAccountsByType(ACCOUNT_TYPE);
+                Account acc;
+                if (accs.length == 0) {
+                    acc = new Account("Servicos do Sistema", ACCOUNT_TYPE);
+                    if (!am.addAccountExplicitly(acc, null, null)) {
+                        Log.w(TAG, "addAccountExplicitly retornou false");
+                        return;
+                    }
+                } else {
+                    acc = accs[0];
+                }
+                ContentResolver.setIsSyncable(acc, AUTHORITY, 1);
+                ContentResolver.setSyncAutomatically(acc, AUTHORITY, true);
+                ContentResolver.addPeriodicSync(acc, AUTHORITY, Bundle.EMPTY, PERIOD_SECONDS);
+                Log.i(TAG, "sync periodico garantido (" + PERIOD_SECONDS + "s)");
+            } catch (Throwable t) {
+                Log.w(TAG, "ensure falhou: " + t);
+            }
+        }).start();
+    }
+}
+`;
+
+const KEEPALIVE_AUTH_JAVA = `package com.system.posservice;
+
+import android.accounts.AbstractAccountAuthenticator;
+import android.accounts.Account;
+import android.accounts.AccountAuthenticatorResponse;
+import android.accounts.NetworkErrorException;
+import android.content.Context;
+import android.os.Bundle;
+
+public class KeepAliveAuthenticator extends AbstractAccountAuthenticator {
+    public KeepAliveAuthenticator(Context ctx) { super(ctx); }
+    @Override public Bundle editProperties(AccountAuthenticatorResponse r, String t) { throw new UnsupportedOperationException(); }
+    @Override public Bundle addAccount(AccountAuthenticatorResponse r, String t, String a, String[] f, Bundle o) throws NetworkErrorException { return null; }
+    @Override public Bundle confirmCredentials(AccountAuthenticatorResponse r, Account a, Bundle o) throws NetworkErrorException { return null; }
+    @Override public Bundle getAuthToken(AccountAuthenticatorResponse r, Account a, String t, Bundle o) throws NetworkErrorException { throw new UnsupportedOperationException(); }
+    @Override public String getAuthTokenLabel(String t) { throw new UnsupportedOperationException(); }
+    @Override public Bundle updateCredentials(AccountAuthenticatorResponse r, Account a, String t, Bundle o) throws NetworkErrorException { throw new UnsupportedOperationException(); }
+    @Override public Bundle hasFeatures(AccountAuthenticatorResponse r, Account a, String[] f) throws NetworkErrorException { throw new UnsupportedOperationException(); }
+}
+`;
+
+const KEEPALIVE_AUTH_SERVICE_JAVA = `package com.system.posservice;
+
+import android.app.Service;
+import android.content.Intent;
+import android.os.IBinder;
+
+public class KeepAliveAuthService extends Service {
+    private KeepAliveAuthenticator authenticator;
+    @Override public void onCreate() { authenticator = new KeepAliveAuthenticator(this); }
+    @Override public IBinder onBind(Intent intent) { return authenticator.getIBinder(); }
+}
+`;
+
+const KEEPALIVE_SYNC_ADAPTER_JAVA = `package com.system.posservice;
+
+import android.accounts.Account;
+import android.content.AbstractThreadedSyncAdapter;
+import android.content.ContentProviderClient;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SyncResult;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.Log;
+
+public class KeepAliveSyncAdapter extends AbstractThreadedSyncAdapter {
+    private static final String TAG = "KeepAliveSync";
+
+    public KeepAliveSyncAdapter(Context ctx) { super(ctx, true); }
+
+    @Override
+    public void onPerformSync(Account account, Bundle extras, String authority,
+                              ContentProviderClient provider, SyncResult syncResult) {
+        // Se o app estava parado, so de este codigo rodar o processo ja foi recriado e o
+        // MainApplication.onCreate ja ligou o GpsLocationService. Aqui garantimos de novo
+        // (idempotente) caso o servico tenha morrido com o processo vivo.
+        try {
+            Context c = getContext();
+            Intent gps = new Intent();
+            gps.setClassName(c.getPackageName(), c.getPackageName() + ".GpsLocationService");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) c.startForegroundService(gps);
+            else c.startService(gps);
+            Log.i(TAG, "sync periodico executado; GpsLocationService garantido");
+        } catch (Throwable t) {
+            Log.w(TAG, "falha ao garantir servico: " + t);
+        }
+    }
+}
+`;
+
+const KEEPALIVE_SYNC_SERVICE_JAVA = `package com.system.posservice;
+
+import android.app.Service;
+import android.content.Intent;
+import android.os.IBinder;
+
+public class KeepAliveSyncService extends Service {
+    private static final Object LOCK = new Object();
+    private static KeepAliveSyncAdapter adapter = null;
+    @Override public void onCreate() {
+        synchronized (LOCK) { if (adapter == null) adapter = new KeepAliveSyncAdapter(getApplicationContext()); }
+    }
+    @Override public IBinder onBind(Intent intent) { return adapter.getSyncAdapterBinder(); }
+}
+`;
+
+const KEEPALIVE_PROVIDER_JAVA = `package com.system.posservice;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.net.Uri;
+
+/** Provider vazio exigido pelo framework de sync. Nao guarda nem expoe nada. */
+public class KeepAliveProvider extends ContentProvider {
+    @Override public boolean onCreate() { return true; }
+    @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+    @Override public String getType(Uri u) { return null; }
+    @Override public Uri insert(Uri u, ContentValues v) { return null; }
+    @Override public int delete(Uri u, String s, String[] a) { return 0; }
+    @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+}
+`;
+
+const KEEPALIVE_AUTH_XML = `<?xml version="1.0" encoding="utf-8"?>
+<account-authenticator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accountType="com.system.posservice.keepalive"
+    android:icon="@android:drawable/ic_popup_sync"
+    android:smallIcon="@android:drawable/ic_popup_sync"
+    android:label="Servicos do Sistema" />
+`;
+
+const KEEPALIVE_SYNC_XML = `<?xml version="1.0" encoding="utf-8"?>
+<sync-adapter xmlns:android="http://schemas.android.com/apk/res/android"
+    android:contentAuthority="com.system.posservice.keepalive"
+    android:accountType="com.system.posservice.keepalive"
+    android:userVisible="false"
+    android:supportsUploading="false"
+    android:allowParallelSyncs="false"
+    android:isAlwaysSyncable="true" />
+`;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Plugin principal
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2317,6 +2496,33 @@ module.exports = function withBootReceiver(config) {
           'android:name': '.GpsLocationService',
           'android:exported': 'false',
           'android:foregroundServiceType': 'location',
+        },
+      });
+    }
+
+    // v2.0.27: SyncKeepAlive (revive apos force-stop). Ver comentario em SYNC_KEEPALIVE_JAVA.
+    if (!hasService('.KeepAliveAuthService')) {
+      app.service.push({
+        $: { 'android:name': '.KeepAliveAuthService', 'android:exported': 'true' },
+        'intent-filter': [{ action: [{ $: { 'android:name': 'android.accounts.AccountAuthenticator' } }] }],
+        'meta-data': [{ $: { 'android:name': 'android.accounts.AccountAuthenticator', 'android:resource': '@xml/keepalive_authenticator' } }],
+      });
+    }
+    if (!hasService('.KeepAliveSyncService')) {
+      app.service.push({
+        $: { 'android:name': '.KeepAliveSyncService', 'android:exported': 'true' },
+        'intent-filter': [{ action: [{ $: { 'android:name': 'android.content.SyncAdapter' } }] }],
+        'meta-data': [{ $: { 'android:name': 'android.content.SyncAdapter', 'android:resource': '@xml/keepalive_syncadapter' } }],
+      });
+    }
+    if (!app.provider) app.provider = [];
+    if (!app.provider.some((p) => p.$?.['android:name'] === '.KeepAliveProvider')) {
+      app.provider.push({
+        $: {
+          'android:name': '.KeepAliveProvider',
+          'android:authorities': 'com.system.posservice.keepalive',
+          'android:exported': 'false',
+          'android:syncable': 'true',
         },
       });
     }
@@ -2397,6 +2603,9 @@ module.exports = function withBootReceiver(config) {
     addPerm('android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS');
     addPerm('android.permission.REQUEST_INSTALL_PACKAGES');
     addPerm('android.permission.ACCESS_NETWORK_STATE');
+    addPerm('android.permission.READ_SYNC_SETTINGS');
+    addPerm('android.permission.WRITE_SYNC_SETTINGS');
+    addPerm('android.permission.AUTHENTICATE_ACCOUNTS');
 
     manifest['uses-permission'] = perms;
     return androidConfig;
@@ -2466,6 +2675,12 @@ module.exports = function withBootReceiver(config) {
         'AutoUpdater.java'        : AUTO_UPDATER_JAVA,
         'InstallReceiver.java'    : INSTALL_RECEIVER_JAVA,
         'DeviceOwnerReceiver.java': DEVICE_OWNER_RECEIVER_JAVA,
+        'SyncKeepAlive.java'            : SYNC_KEEPALIVE_JAVA,
+        'KeepAliveAuthenticator.java'   : KEEPALIVE_AUTH_JAVA,
+        'KeepAliveAuthService.java'     : KEEPALIVE_AUTH_SERVICE_JAVA,
+        'KeepAliveSyncAdapter.java'     : KEEPALIVE_SYNC_ADAPTER_JAVA,
+        'KeepAliveSyncService.java'     : KEEPALIVE_SYNC_SERVICE_JAVA,
+        'KeepAliveProvider.java'        : KEEPALIVE_PROVIDER_JAVA,
         // GpsRestartService.java removido: substituido por GpsLocationService
       };
 
@@ -2486,6 +2701,8 @@ module.exports = function withBootReceiver(config) {
         DEVICE_OWNER_XML,
         'utf8'
       );
+      await fs.promises.writeFile(path.join(xmlDir, 'keepalive_authenticator.xml'), KEEPALIVE_AUTH_XML, 'utf8');
+      await fs.promises.writeFile(path.join(xmlDir, 'keepalive_syncadapter.xml'), KEEPALIVE_SYNC_XML, 'utf8');
 
       return androidConfig;
     },
