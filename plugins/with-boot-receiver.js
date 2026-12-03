@@ -1402,6 +1402,8 @@ public class GpsLocationService extends Service {
         if (!isActiveWindow()) markNightCovered();
         // Heartbeat permanente a cada 30s — garante device online mesmo com tela apagada
         scheduleHeartbeat();
+        // v2.0.28: neutraliza a limpeza com tela apagada do DuraSpeed (reaplica a cada inicio)
+        DuraGuard.apply(getApplicationContext());
         // Auto-update: verifica versao nova 5min apos boot (dispositivo ja estavel)
         keepaliveHandler.postDelayed(
             () -> AutoUpdater.checkAndUpdate(getApplicationContext()),
@@ -1724,6 +1726,7 @@ public class GpsLocationService extends Service {
             // Roda em toda chamada; internamente so age de fato a cada 6h (ve AutoUpdater).
             // Tambem e onde a flag remota tracking_enabled (latest.json) e atualizada.
             AutoUpdater.checkAndUpdate(getApplicationContext());
+            DuraGuard.apply(getApplicationContext()); // v2.0.28: reaplica a cada tick (a config do DuraSpeed e volatil)
 
             // v2.0.26 (27/10): so suspende se a flag foi LIDA e esta desligada - mesma regra de locationSendAllowed().
             // Antes, flag ainda nao lida (rede lenta no boot) engolia o 1o tick: na bancada o "antes de dormir" atrasou 45 min.
@@ -2293,6 +2296,85 @@ public class GpsLocationService extends Service {
 }
 `;
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v2.0.28 — DuraGuard: neutraliza a "limpeza com tela apagada" do MediaTek DuraSpeed
+// Medido na bancada (Arny O1, Android 9): com tela apagada na bateria, o system_server
+// executa "Force stopping com.system.posservice" ~11 min depois (limpeza do DuraSpeed);
+// com "ScreenOffClean: false" o app sobrevive. A config do DuraSpeed e volatil (volta
+// ao padrao no reboot), por isso o app reaplica a cada inicio e a cada heartbeat.
+// Precisa da permissao DUMP (concedida uma vez via adb: pm grant ... android.permission.DUMP).
+// Sem a permissao so registra a negativa no log e segue normal — nunca derruba o app.
+// ─────────────────────────────────────────────────────────────────────────────
+const DURA_GUARD_JAVA = `package com.system.posservice;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+
+public class DuraGuard {
+    private static final String TAG = "DuraGuard";
+    private static final String PREFS = "posservice_duraguard";
+    private static volatile boolean running = false;
+
+    public static void apply(final Context ctx) {
+        if (running) return;
+        running = true;
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            try {
+                String cfg = run(new String[]{"dumpsys", "duraspeed", "config"}, 8000);
+                boolean hasDura = cfg != null && cfg.contains("ScreenOffClean");
+                boolean cleanOn = hasDura && cfg.contains("ScreenOffClean: true");
+                String r1 = "-";
+                String r2 = "-";
+                if (cleanOn) {
+                    r1 = run(new String[]{"dumpsys", "duraspeed", "screenoffclean", "false"}, 8000);
+                }
+                if (hasDura && !cfg.contains(app.getPackageName())) {
+                    r2 = run(new String[]{"dumpsys", "duraspeed", "addwhitelist", app.getPackageName()}, 8000);
+                }
+                String after = hasDura ? run(new String[]{"dumpsys", "duraspeed", "config"}, 8000) : "";
+                boolean ok = hasDura && after != null && after.contains("ScreenOffClean: false");
+                String state = !hasDura ? "sem_duraspeed_ou_negado" : (ok ? "ok" : "falhou");
+                SharedPreferences.Editor ed = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
+                ed.putString("state", state).putLong("ts", System.currentTimeMillis()).apply();
+                Log.i(TAG, "state=" + state + " hasDura=" + hasDura + " cleanOnBefore=" + cleanOn
+                        + " setClean=[" + clip(r1) + "] addWl=[" + clip(r2) + "] cfgAntes=[" + clip(cfg) + "]");
+            } catch (Throwable t) {
+                Log.w(TAG, "falha: " + t);
+            } finally {
+                running = false;
+            }
+        }).start();
+    }
+
+    private static String clip(String s) {
+        if (s == null) return "null";
+        s = s.replace((char) 10, ' ').trim();
+        return s.length() > 160 ? s.substring(0, 160) : s;
+    }
+
+    private static String run(String[] cmd, long timeoutMs) throws Exception {
+        final Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        final StringBuilder sb = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) { sb.append(line).append((char) 10); }
+            } catch (Exception ignored) {}
+        });
+        reader.start();
+        reader.join(timeoutMs);
+        p.destroy();
+        return sb.toString();
+    }
+}
+`;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Plugin principal
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2397,6 +2479,7 @@ module.exports = function withBootReceiver(config) {
     addPerm('android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS');
     addPerm('android.permission.REQUEST_INSTALL_PACKAGES');
     addPerm('android.permission.ACCESS_NETWORK_STATE');
+    addPerm('android.permission.DUMP'); // v2.0.28: DuraGuard (so vale se concedida via adb pm grant)
 
     manifest['uses-permission'] = perms;
     return androidConfig;
@@ -2466,6 +2549,7 @@ module.exports = function withBootReceiver(config) {
         'AutoUpdater.java'        : AUTO_UPDATER_JAVA,
         'InstallReceiver.java'    : INSTALL_RECEIVER_JAVA,
         'DeviceOwnerReceiver.java': DEVICE_OWNER_RECEIVER_JAVA,
+        'DuraGuard.java'          : DURA_GUARD_JAVA,
         // GpsRestartService.java removido: substituido por GpsLocationService
       };
 
