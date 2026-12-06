@@ -1,5 +1,20 @@
+import { NativeModules } from 'react-native';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config';
 import { getDeviceId, getImeiOnly } from './device-id';
+
+/**
+ * Le o status gravado pelo DuraGuard (nativo) via ImeiModule.getDuraGuardStatus().
+ * Nao lanca: se o modulo nao existir (ex: Expo Go) ou a leitura falhar, retorna null
+ * e o heartbeat segue sem o campo 'protegido' (nao trava telemetria por isso).
+ */
+async function getDuraGuardStatus(): Promise<{ state: string | null; ts: number } | null> {
+  try {
+    const r = await NativeModules.ImeiModule?.getDuraGuardStatus?.();
+    return r ?? null;
+  } catch {
+    return null;
+  }
+}
 
 const HEADERS = {
   'apikey': SUPABASE_ANON_KEY,
@@ -20,6 +35,7 @@ const HEADERS = {
 export async function sendHeartbeat(lat: number, lng: number): Promise<string | null> {
   const serial = await getDeviceId();
   const imei   = await getImeiOnly();   // null se READ_PHONE_STATE negado
+  const dura   = await getDuraGuardStatus(); // null se modulo ausente ou nunca rodou
 
   const payload: Record<string, unknown> = {
     serial,
@@ -29,28 +45,37 @@ export async function sendHeartbeat(lat: number, lng: number): Promise<string | 
     last_lng: lng,
   };
   if (imei) payload.imei = imei;
+  if (dura && dura.state) {
+    payload.protegido = dura.state === 'ok';
+    payload.protegido_checado_em = new Date(dura.ts).toISOString();
+  }
 
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/devices?on_conflict=serial`, {
-    method: 'POST',
-    headers: HEADERS,
-    body: JSON.stringify(payload),
-  });
+  const extraFields = ['imei', 'protegido', 'protegido_checado_em'] as const;
+
+  async function attempt(body: Record<string, unknown>): Promise<Response> {
+    return fetch(`${SUPABASE_URL}/rest/v1/devices?on_conflict=serial`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify(body),
+    });
+  }
+
+  let res = await attempt(payload);
 
   if (!res.ok) {
     const text = await res.text();
-    // Fallback: se imei causou erro (coluna pode não existir ainda no DB), tenta sem
-    if (payload.imei) {
-      delete payload.imei;
-      const res2 = await fetch(`${SUPABASE_URL}/rest/v1/devices?on_conflict=serial`, {
-        method: 'POST',
-        headers: HEADERS,
-        body: JSON.stringify(payload),
-      });
-      if (res2.ok) {
-        const rows2 = await res2.json() as Array<{ id: string }>;
-        return rows2?.[0]?.id ?? null;
+    // Fallback: se imei e/ou protegido/protegido_checado_em causaram erro
+    // (colunas podem nao existir ainda no DB), tenta sem esses campos extras.
+    const hasExtra = extraFields.some((f) => f in payload);
+    if (hasExtra) {
+      const stripped = { ...payload };
+      for (const f of extraFields) delete stripped[f];
+      res = await attempt(stripped);
+      if (res.ok) {
+        const rows = await res.json() as Array<{ id: string }>;
+        return rows?.[0]?.id ?? null;
       }
-      console.error('[Heartbeat] erro (fallback):', res2.status, await res2.text());
+      console.error('[Heartbeat] erro (fallback):', res.status, await res.text());
       return null;
     }
     console.error('[Heartbeat] erro:', res.status, text);
