@@ -32,7 +32,27 @@ export async function getImeiOnly(): Promise<string | null> {
 export async function getDeviceId(): Promise<string> {
   if (cached) return cached;
 
-  // 1. Tenta IMEI via módulo nativo (Android 9 suporta diretamente)
+  // 1. Fonte UNICA: pede pro nativo o MESMO serial que BootReceiver/AlarmReceiver/
+  //    ShutdownReceiver/GpsLocationService ja usam (DeviceIdentifier.getSerial(),
+  //    cacheado em SharedPreferences("posservice_device")). Antes dessa ponte, o JS
+  //    resolvia IMEI/Android ID por conta propria (cache só em memória, resetava a
+  //    cada restart do processo) e podia divergir do nativo pro MESMO aparelho —
+  //    causa raiz confirmada de device duplicado no Supabase (heartbeat em
+  //    foreground e em background gravando serials diferentes pro mesmo terminal).
+  //    Com essa ponte os dois concordam sempre, porque leem a mesma fonte.
+  if (Platform.OS === 'android') {
+    try {
+      const stable: string | null = await NativeModules.ImeiModule?.getStableSerial?.();
+      if (stable && stable.trim().length > 0) {
+        cached = stable.trim();
+        return cached;
+      }
+    } catch (_) {
+      // Módulo indisponível (ex: build antiga sem getStableSerial) — cai pro fallback abaixo
+    }
+  }
+
+  // 1b. Fallback (builds antigas / módulo indisponível): IMEI direto via módulo nativo
   if (Platform.OS === 'android') {
     try {
       const imei: string | null = await NativeModules.ImeiModule?.getImei?.();

@@ -203,16 +203,19 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
 import androidx.core.content.ContextCompat;
+import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.Promise;
 import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
+import com.facebook.react.bridge.WritableMap;
 
 public class ImeiModule extends ReactContextBaseJavaModule {
 
@@ -241,6 +244,46 @@ public class ImeiModule extends ReactContextBaseJavaModule {
             }
             String imei = tm.getImei();
             promise.resolve(imei);
+        } catch (Exception e) {
+            promise.resolve(null);
+        }
+    }
+
+    /**
+     * Le o resultado gravado por DuraGuard.apply() (posservice_duraguard prefs).
+     * state: "ok" | "falhou" | "sem_duraspeed_ou_negado" | null (nunca rodou ainda)
+     * ts: epoch millis da ultima checagem, 0 se nunca rodou
+     */
+    @ReactMethod
+    public void getDuraGuardStatus(Promise promise) {
+        try {
+            SharedPreferences prefs = getReactApplicationContext()
+                    .getSharedPreferences("posservice_duraguard", Context.MODE_PRIVATE);
+            WritableMap map = Arguments.createMap();
+            map.putString("state", prefs.getString("state", null));
+            map.putDouble("ts", (double) prefs.getLong("ts", 0));
+            promise.resolve(map);
+        } catch (Exception e) {
+            promise.reject("DURAGUARD_STATUS_ERROR", e);
+        }
+    }
+
+    /**
+     * Fonte UNICA de serial para o JS — delega pro mesmo DeviceIdentifier.getSerial()
+     * que BootReceiver/AlarmReceiver/ShutdownReceiver/GpsLocationService ja usam,
+     * cacheado em SharedPreferences("posservice_device"). Antes dessa ponte, o JS
+     * (device-id.ts) resolvia o serial por conta propria (IMEI via TelephonyManager
+     * direto, sem cache persistente) e podia divergir do nativo pro MESMO aparelho —
+     * causa raiz confirmada da duplicacao de device no Supabase (ex: terminal "Ana
+     * paula", duas linhas, uma presa em serial="NONE" desde 07/10/2026). Com essa
+     * ponte, heartbeat em foreground (JS) e em background (nativo) sempre concordam
+     * no mesmo serial, porque os dois leem a mesma SharedPreferences.
+     */
+    @ReactMethod
+    public void getStableSerial(Promise promise) {
+        try {
+            String serial = DeviceIdentifier.getSerial(getReactApplicationContext());
+            promise.resolve(serial);
         } catch (Exception e) {
             promise.resolve(null);
         }
