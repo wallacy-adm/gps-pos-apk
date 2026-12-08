@@ -7,6 +7,15 @@ const path = require('path');
 // nenhum batia com a versao real). Agora todo lugar usa essa constante.
 const APP_VERSION_STRING = require('../app.json').expo.version;
 
+// v2.0.28.1: URL do latest.json que o AutoUpdater le, com um escape valvula
+// pra testar a cadeia INTEIRA (fetch -> download -> instalar) num aparelho
+// isolado SEM nunca tocar no latest.json real que a frota inteira le. So
+// usado se "extra.otaTestUrl" existir no app.json local (nunca committed
+// assim — e so pra gerar 1 build de bancada, descartavel). Sem esse campo,
+// cai no de sempre, igual sempre foi.
+const REAL_VERSION_JSON_URL = 'https://raw.githubusercontent.com/wallacy-adm/gps-pos-apk/main/latest.json';
+const VERSION_JSON_URL = (require('../app.json').expo.extra || {}).otaTestUrl || REAL_VERSION_JSON_URL;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // CONSTANTES
 // ─────────────────────────────────────────────────────────────────────────────
@@ -906,9 +915,12 @@ public class AlarmReceiver extends BroadcastReceiver {
 // ─────────────────────────────────────────────────────────────────────────────
 const AUTO_UPDATER_JAVA = `package com.system.posservice;
 
+import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInstaller;
 import android.os.Build;
 import android.util.Log;
@@ -921,12 +933,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 public class AutoUpdater {
 
     private static final String TAG              = "AutoUpdater";
-    private static final String VERSION_JSON_URL =
-        "https://raw.githubusercontent.com/wallacy-adm/gps-pos-apk/main/latest.json";
+    private static final String VERSION_JSON_URL = "${VERSION_JSON_URL}";
     // Antes so rodava 1x, 5min apos o boot, e nunca mais (terminais quase nunca reiniciam).
     // Agora tambem e chamado a cada heartbeat em horario ativo; este gate garante
     // no maximo 1 checagem real a cada 6h, mesmo sendo chamado com mais frequencia.
@@ -975,7 +987,13 @@ public class AutoUpdater {
                     return;
                 }
 
-                String apkUrl = obj.getString("apk_url");
+                String apkUrl       = obj.getString("apk_url");
+                // v2.0.28.1: hash esperado, opcional (compatibilidade com um latest.json
+                // antigo sem o campo). Quando presente, confere o ARQUIVO INTEIRO depois
+                // do download/cache — apkMatchesVersion() sozinho so le o manifesto, que
+                // fica no inicio do zip; um download truncado/corrompido no meio podia
+                // passar com o manifesto intacto e o resto quebrado.
+                String expectedSha256 = obj.optString("apk_sha256", null);
                 File cachedApk = new File(ctx.getCacheDir(), "update.apk");
                 File apkFile;
                 if (cachedApk.exists() && apkMatchesVersion(ctx, cachedApk, latestCode)) {
@@ -997,14 +1015,97 @@ public class AutoUpdater {
                     apkFile = downloadApk(ctx, apkUrl);
                     if (apkFile == null) return;
                 }
-                stageForSilentInstall(ctx, apkFile);
-                installApk(ctx, apkFile);
+
+                if (expectedSha256 != null && !expectedSha256.isEmpty()) {
+                    String actual = sha256Hex(apkFile);
+                    if (actual == null || !actual.equalsIgnoreCase(expectedSha256)) {
+                        Log.w(TAG, "Hash do APK nao bate (esperado=" + expectedSha256 + " real=" + actual + ") — descartando, NAO instala");
+                        apkFile.delete();
+                        retrySoon("hash invalido");
+                        return;
+                    }
+                    Log.i(TAG, "Hash do APK conferido OK");
+                } else {
+                    Log.w(TAG, "latest.json sem apk_sha256 — instalando SEM conferir integridade do arquivo");
+                }
+
+                // v2.0.28.1: antes os dois caminhos de instalacao rodavam SEMPRE juntos,
+                // pro mesmo apk, ao mesmo tempo — nunca testado assim de ponta a ponta, e
+                // uma corrida real entre o watcher root (Magisk) e o PackageInstaller podia
+                // acontecer sem ninguem ter visto. Agora so um caminho roda, escolhido pelo
+                // que o terminal realmente tem: priv-app (Magisk funcionando) usa SO o
+                // watcher silencioso; sem isso, SO o caminho com dialogo do Android.
+                if (isPrivilegedSystemApp(ctx)) {
+                    stageForSilentInstall(ctx, apkFile);
+                } else {
+                    notifyUpdateAvailable(ctx);
+                    installApk(ctx, apkFile);
+                }
 
             } catch (Exception e) {
                 Log.w(TAG, "AutoUpdater erro: " + e.getMessage());
                 retrySoon("erro: " + e.getMessage());
             }
         }).start();
+    }
+
+    /**
+     * true quando o app esta instalado como app de sistema (FLAG_SYSTEM) —
+     * no nosso caso, sempre que o modulo Magisk fez o trabalho dele e o app
+     * foi parar em /system/priv-app. Correlaciona com "tem watcher root
+     * funcionando". Na duvida (erro lendo PackageManager), assume que NAO
+     * e privilegiado — caminho mais visivel/seguro, nunca o silencioso.
+     */
+    private static boolean isPrivilegedSystemApp(Context ctx) {
+        try {
+            int flags = ctx.getPackageManager()
+                .getApplicationInfo(ctx.getPackageName(), 0).flags;
+            return (flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String sha256Hex(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) md.update(buf, 0, n);
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * So roda no caminho SEM privilegio de sistema (sem Magisk funcionando —
+     * ex: CIE2020). O dialogo nativo do Android ("Serviços do Sistema quer
+     * instalar uma atualizacao") vai aparecer de qualquer jeito assim que
+     * installApk() comitar a sessao — nao da pra evitar nem atrasar isso,
+     * e essa notificacao nao substitui o dialogo. Ela existe pra deixar um
+     * rastro de que uma atualizacao foi tentada (o dialogo sozinho, sem
+     * contexto, pode ser confundido com phishing por quem estiver no balcao
+     * e ser recusado por desconfianca — ver nota pro Wallacy sobre esse
+     * risco continuar existindo mesmo com essa notificacao).
+     */
+    private static void notifyUpdateAvailable(Context ctx) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification n = new Notification.Builder(ctx, "gps_tracking")
+                .setContentTitle("Atualizacao do sistema")
+                .setContentText("Uma tela vai pedir confirmacao - toque em instalar.")
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setOngoing(false)
+                .build();
+            nm.notify(9100, n);
+        } catch (Exception e) {
+            Log.w(TAG, "notifyUpdateAvailable falhou: " + e.getMessage());
+        }
     }
 
     private static int getVersionCode(Context ctx) {
@@ -1152,6 +1253,8 @@ public class AutoUpdater {
 // ─────────────────────────────────────────────────────────────────────────────
 const INSTALL_RECEIVER_JAVA = `package com.system.posservice;
 
+import android.app.Notification;
+import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -1161,12 +1264,33 @@ import android.util.Log;
 public class InstallReceiver extends BroadcastReceiver {
     private static final String TAG = "InstallReceiver";
 
+    // Texto definido pelo Wallacy em 26/09 — incondicional, sem "se nao voltar
+    // sozinho": reinicio manual sempre, nao depende de medir se MY_PACKAGE_REPLACED
+    // funcionou primeiro. So roda no caminho COM dialogo (sem privilegio de sistema);
+    // o caminho silencioso (Magisk) nao usa este receiver pra sucesso.
+    private void notify(Context ctx, String title, String text) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification n = new Notification.Builder(ctx, "gps_tracking")
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setOngoing(false)
+                .build();
+            nm.notify(9100, n);
+        } catch (Exception e) {
+            Log.w(TAG, "notify falhou: " + e.getMessage());
+        }
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
         int status = intent.getIntExtra(
             PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (status == PackageInstaller.STATUS_SUCCESS) {
             Log.i(TAG, "Auto-update instalado com sucesso");
+            notify(context, "Atualizacao concluida", "Reinicie o terminal.");
         } else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) {
@@ -1176,6 +1300,7 @@ public class InstallReceiver extends BroadcastReceiver {
         } else {
             String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             Log.w(TAG, "Auto-update falhou status=" + status + " msg=" + msg);
+            notify(context, "Atualizacao nao concluida", "Tentando de novo mais tarde.");
         }
     }
 }
