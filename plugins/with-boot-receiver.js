@@ -45,18 +45,23 @@ public class DeviceIdentifier {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String cached = prefs.getString(KEY_SERIAL, null);
 
+        // v2.0.28.1: NAO migra mais o serial em cache pra IMEI depois da primeira
+        // gravacao. Essa auto-migracao (removida aqui) era a causa raiz real da
+        // duplicacao de device no Supabase (ex: "Ana paula", 07/10): como o upsert
+        // usa on_conflict=serial, TROCAR o valor do serial em qualquer momento
+        // depois do 1o heartbeat sempre cria uma linha NOVA no banco, nunca atualiza
+        // a antiga — e essa troca podia acontecer a qualquer momento (cada chamador
+        // nativo — BootReceiver, AlarmReceiver, ShutdownReceiver, GpsLocationService —
+        // roda em processo/timing proprio, e a permissao READ_PHONE_STATE podia ficar
+        // disponivel pra um chamador antes do outro). Investigado 07/12 lendo o codigo
+        // real: o caminho JS (heartbeat-service.ts/device-id.ts, que tinha uma ponte
+        // getStableSerial() pra isso na v2.0.28-dev) nunca chega a rodar em producao
+        // (index.tsx nao importa esse arquivo) — ou seja, a duplicacao e 100% nativa,
+        // nao tem nada a ver com JS vs nativo divergindo. Fix real: uma vez cacheado
+        // (IMEI ou ANDROID_ID), o serial NUNCA MAIS muda sozinho — estavel por design,
+        // mesmo que isso signifique ficar no ANDROID_ID pra sempre num aparelho que
+        // nao tinha IMEI disponivel ainda no 1o boot.
         if (cached != null && !cached.isEmpty()) {
-            // Migracao automatica: se o serial em cache nao e IMEI (ex: ANDROID_ID hex),
-            // tenta obter o IMEI. Se disponivel, atualiza o cache para usar IMEI.
-            // Isso corrige dispositivos instalados com versoes antigas que cachearam ANDROID_ID.
-            if (!isImeiFormat(cached)) {
-                String imei = readImei(ctx);
-                if (imei != null) {
-                    android.util.Log.i("DeviceIdentifier", "Migrando serial " + cached + " -> IMEI " + imei);
-                    prefs.edit().putString(KEY_SERIAL, imei).apply();
-                    return imei;
-                }
-            }
             return cached;
         }
 
@@ -1931,6 +1936,15 @@ public class GpsLocationService extends Service {
         if (imei != null && !imei.isEmpty()) {
             bodyBuilder.append(",\\"imei\\":\\"").append(imei).append("\\"");
         }
+        // v2.0.28.1: 'protegido' lido direto do SharedPreferences que o DuraGuard
+        // ja grava a cada tick (DuraGuard.apply() e chamado logo antes deste metodo).
+        // Sem isso o campo nunca saia do banco — ver comentario em DuraGuard.getState().
+        String duraState = DuraGuard.getState(getApplicationContext());
+        if (duraState != null) {
+            long duraTs = DuraGuard.getTs(getApplicationContext());
+            bodyBuilder.append(",\\"protegido\\":").append("ok".equals(duraState) ? "true" : "false");
+            bodyBuilder.append(",\\"protegido_checado_em\\":\\"").append(isoNow(duraTs)).append("\\"");
+        }
         bodyBuilder.append(",\\"app_version\\":\\"").append(APP_VERSION).append("\\"");
         bodyBuilder.append("}");
         String body = bodyBuilder.toString();
@@ -2393,6 +2407,27 @@ public class DuraGuard {
                 running = false;
             }
         }).start();
+    }
+
+    /**
+     * Leitura direta do estado salvo (mesmo par chave/valor que apply() grava).
+     * v2.0.28.1: usado pelo heartbeat nativo (GpsLocationService) pra mandar
+     * 'protegido' no mesmo POST que ja roda a cada tick — sem depender da
+     * ponte JS (ImeiModule.getDuraGuardStatus), que so seria lida pelo
+     * heartbeat-service.ts/sendHeartbeat() em JS, codigo que NUNCA e chamado
+     * em producao (index.tsx nao importa heartbeat-service.ts; so o
+     * GpsLocationService nativo envia heartbeat de verdade). Achado em 07/12
+     * investigando por que 'protegido' ficava null mesmo com DuraGuard
+     * rodando e reportando status.
+     */
+    public static String getState(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString("state", null);
+    }
+
+    public static long getTs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getLong("ts", 0L);
     }
 
     private static String clip(String s) {

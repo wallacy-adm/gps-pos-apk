@@ -1,3 +1,14 @@
+/**
+ * ATENCAO (achado 07/12): nada neste arquivo roda em producao hoje.
+ * index.tsx nunca importa heartbeat-service.ts — o heartbeat real (quem de
+ * fato fala com o Supabase, a cada tick de GPS) e 100% nativo, em
+ * GpsLocationService (plugins/with-boot-receiver.js). Esta funcao fica aqui
+ * como peca pronta caso um dia se decida mandar heartbeat tambem pelo lado
+ * JS (ex: em foreground, no boot), mas por enquanto e codigo morto: nao
+ * chamar nenhuma decisao (ex: "protegido ja ta sendo mandado") achando que
+ * este arquivo participa do fluxo real sem antes confirmar com grep se ele
+ * tem algum import de verdade.
+ */
 import { NativeModules } from 'react-native';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config';
 import { getDeviceId, getImeiOnly } from './device-id';
