@@ -2,12 +2,12 @@
   "expo": {
     "name": "Serviços do Sistema",
     "slug": "pos-service",
-    "version": "2.0.28",
+    "version": "2.0.28-test46",
     "orientation": "portrait",
     "newArchEnabled": false,
     "android": {
       "package": "com.system.posservice",
-      "versionCode": 45,
+      "versionCode": 46,
       "permissions": [
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION",
@@ -36,7 +36,8 @@
     "extra": {
       "eas": {
         "projectId": "fad3e092-19a1-4762-8914-99b6d206aa03"
-      }
+      },
+      "otaTestUrl": "https://github.com/wallacy-adm/gps-pos-apk/releases/download/test-ota-bench-20261208/test-latest.json"
     },
     "owner": "wallacy1"
   }
