@@ -84,6 +84,42 @@ public class DeviceIdentifier {
         return serial;
     }
 
+    /**
+     * Como getSerial(), mas se ainda nao houver serial cacheado, espera ate
+     * maxWaitMs (polling a cada 500ms) a permissao READ_PHONE_STATE ficar
+     * disponivel antes de aceitar ANDROID_ID como serial definitivo.
+     *
+     * v2.0.28.2 (achado auditando o freeze de serial da v2.0.28.1 acima):
+     * sem essa espera, um aparelho NOVO (1o boot de verdade, logo apos
+     * instalar — MainActivity ainda nao pediu/recebeu a permissao) congelava
+     * em ANDROID_ID pra sempre, mesmo o IMEI real ficando disponivel segundos
+     * depois. O freeze em si (v2.0.28.1) continua certo — so faltava dar uma
+     * chance curta e limitada ao IMEI antes de aceitar o fallback definitivo.
+     *
+     * CUIDADO — usar SOMENTE a partir de uma thread em background (BootReceiver
+     * via goAsync/Thread, GpsLocationService via Thread). NUNCA chamar a partir
+     * de ShutdownReceiver ou AlarmReceiver: o onReceive() dos dois roda direto
+     * na main thread, com orcamento de tempo curto de proposito (ShutdownReceiver
+     * tem timeout de rede de 1.5s justamente pra tentar rodar antes do Android
+     * matar o processo no desligamento) — bloquear ali reintroduziria um risco
+     * pior do que o que estamos corrigindo.
+     */
+    public static String getSerialWithGrace(Context ctx, long maxWaitMs) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String cached = prefs.getString(KEY_SERIAL, null);
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
+        }
+        String imei = readImei(ctx);
+        long waited = 0;
+        while (imei == null && waited < maxWaitMs) {
+            try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
+            waited += 500;
+            imei = readImei(ctx);
+        }
+        return getSerial(ctx); // cacheia (IMEI se achou, ANDROID_ID senao) e retorna
+    }
+
     /** IMEI valido: exatamente 15 digitos numericos. ANDROID_ID e hex com 16 chars. */
     private static boolean isImeiFormat(String s) {
         return s != null && s.matches("\\\\d{15}");
@@ -482,7 +518,9 @@ public class BootReceiver extends BroadcastReceiver {
         final Context appCtx = context.getApplicationContext();
         new Thread(() -> {
             try {
-                String serial = DeviceIdentifier.getSerial(appCtx);
+                // getSerialWithGrace: em thread de background (goAsync), seguro
+                // esperar um pouco pelo IMEI no 1o boot real (ver nota na classe)
+                String serial = DeviceIdentifier.getSerialWithGrace(appCtx, 8000);
                 String imei   = DeviceIdentifier.readImei(appCtx);
                 double lat = 0, lng = 0;
                 boolean hasLoc = false;
@@ -1978,7 +2016,9 @@ public class GpsLocationService extends Service {
     private void sendBootHeartbeat() {
         new Thread(() -> {
             try {
-                String serial = DeviceIdentifier.getSerial(getApplicationContext());
+                // getSerialWithGrace: em thread de background (Thread proprio),
+                // seguro esperar um pouco pelo IMEI no 1o boot real (ver nota na classe)
+                String serial = DeviceIdentifier.getSerialWithGrace(getApplicationContext(), 8000);
                 String imei = DeviceIdentifier.readImei(getApplicationContext());
                 String now  = isoNow(System.currentTimeMillis());
 
