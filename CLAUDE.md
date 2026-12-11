@@ -1,386 +1,201 @@
 # CLAUDE.md — GPS POS APK
 > Lido automaticamente pelo Claude Code ao abrir este projeto.
-> Ultima atualizacao: 2026-05-31 | Versao do codigo: versionCode 29 / v2.0.12
+> Ultima atualizacao: 2026-12-10 | Branch ativa: v2.0.28-dev (nao mergeada ainda) | Producao (frota): v2.0.26 / versionCode 43
 
 ---
 
 ## O QUE E ESTE PROJETO
 
-APK Android invisivel que roda em terminais POS (Smartpos Arny AR-SP5, Sunmi V2, PDA POS generico).
-Envia localizacao GPS a cada 30s para o Supabase. Se disfarça como "Servicos do Sistema".
+APK Android invisivel que roda em ~29-32 terminais POS fisicos espalhados pela cidade (Lagoa Seca/Campina Grande),
+um por estabelecimento comercial (nao e a frota do proprio motel). Envia localizacao GPS pro Supabase.
+Se disfarca como "Servicos do Sistema", instalado via modulo Magisk em `/system/priv-app/` — unica forma
+confirmada de sobreviver aos MDMs hostis pre-instalados no hardware chines barato (Arny, Sunmi, etc).
 
 - **Pacote Android**: `com.system.posservice`
-- **APK local**: `C:\eas\gps-pos-apk\` (este diretorio — sem acento, path seguro para EAS)
-- **Dashboard admin**: `C:\Users\walla\OneDrive\Area de Trabalho\gps-pos-tracker-lovable\`
-- **GitHub APK**: https://github.com/wallacy-adm/gps-pos-apk
-- **GitHub Dashboard**: https://github.com/wallacy-adm/gps-pos-tracker
-- **Supabase**: https://pbzoggfmegmawbnmblpm.supabase.co
-- **EAS Project ID**: `fad3e092-19a1-4762-8914-99b6d206aa03`
+- **Repo**: `wallacy-adm/gps-pos-apk` (publico, GitHub)
+- **EAS Project ID**: `fad3e092-19a1-4762-8914-99b6d206aa03` (so usado se alguem rodar `eas` manualmente —
+  o pipeline real NAO usa EAS, ver secao de build abaixo)
+- **Painel (producao)**: projeto Lovable "Fleet Track" (gps-cg), workspace `jbloteriascg's Lovable`.
+  Supabase do painel novo: `kyxowmjriiqzjacwltja.supabase.co`. Repo do painel ainda nao localizado no GitHub
+  (nao e `wallacy-adm/gps-cg`, que nao existe — ver `/areas/gps-pos-tracker.md` na memoria pra detalhe)
+- **Painel antigo** (so leitura, backend morto): `gps-pos.lovable.app`, Supabase `pbzoggfmegmawbnmblpm` (morto)
+
+**IMPORTANTE**: nao confundir com o repo `wallacy-adm/gps-pos-tracker`, que e um painel ANTIGO e diferente
+(aponta pro Supabase morto, seu proprio CLAUDE.md parado em 28/05). Este arquivo documenta o APK.
 
 ---
 
-## STATUS ATUAL — 2026-05-31
+## STATUS ATUAL
 
-### Build atual — v2.0.12 / versionCode 29 — BUILD DISPARADO ⏳
-Commit: `8044f41` — cross-val GPS vs NETWORK (20min) + cache expiry 20min
-
-**FIX AR-SP5 — Localização instável (pin pulando km):**
-- Root cause: A-GPS indoor aquecia após 30-45min, reportava acc=7-8m mas posição errada de km
-- Janela de proteção NETWORK estendida: 5min → 20min (`networkAge < 20 * 60_000L`)
-- Cross-validation: se GPS chegar >500m longe do último NETWORK fix → rejeitado com log
-- Cache expiry: `lastKnownLocation` com >20min de idade → expirado → heartbeat vira keepalive
-- Novo campo `lastNetworkLocation` armazena coordenada real do NETWORK para comparação
-- Zero impacto em devices com dados móveis (`lastNetworkFixTime = 0` → condição false)
-
-### Build anterior — v2.0.11 / versionCode 28 — VALIDADO ✅ AR-SP5 + V2
-Commit: `48902f3` — fix UUID off-by-one (idx+7 → idx+6)
-
-**BUG CRITICO RESOLVIDO (Primeira localizacao hoje vazia / Location HTTP 400):**
-- Root cause: sendHeartbeat() extraia UUID com idx+7 em vez de idx+6
-- "id":"  tem 6 chars; idx+7 pulava o 1o char do UUID → 35 chars → HTTP 400
-- locations table ficava vazia → dashboard mostrava "Sem localizacao registrada hoje"
-- Fix: replace_all idx+7 → idx+6 em 3 ocorrencias (extractDeviceUuid, sendHeartbeat x2)
-
-**BUG 2 RESOLVIDO (device offline com tela apagada) — v2.0.10:**
-- Root cause: scheduleKeepalive() parava apos 1o fix → sem heartbeat com tela off
-- Fix: scheduleHeartbeat() permanente a cada 30s, nunca para
-- Usa lastKnownLocation (ultimo fix cacheado) quando providers dormem (WiFi dorme com tela off)
-- sendToSupabase() usa System.currentTimeMillis() para last_seen_at
-  → device fica "online" mesmo reenviando fix antigo
-
-**BUG 2 RESOLVIDO (IMEI nao mostrado — V2 usando ANDROID_ID):**
-- Root cause: SharedPreferences preservado pelo adb install -r → V2 cacheava ANDROID_ID
-- Fix: DeviceIdentifier.getSerial() detecta cache nao-IMEI e migra automaticamente
-- isImeiFormat(): valida \\d{15} — ANDROID_ID tem 16 chars hex, nao passa
-- Na V2: proximo boot com v2.0.10 migra 5c12bcd5a53227d1 → IMEI 862595062719725
-
-**VALIDADO NO AR-SP5 em 2026-05-27:**
-- v2.0.10 instalado, BootReceiver disparou, TaskService limpou tasks legadas ✅
-- NETWORK fix aceito: acc=22.5m logo apos boot ✅
-- Com tela APAGADA: NETWORK_PROVIDER continua ativo (cell tower fallback, acc=100m) ✅
-- 3 minutos com tela apagada → status=online, last_seen_at fresco (01:11 BRT) ✅
-- Bug "tela off → offline" RESOLVIDO — nunca foi offline no teste
-- app_version="2.0.10" confirmado no Supabase ✅
-
-**PENDENTE: instalar v2.0.10 na V2 e validar migração IMEI**
-
-### Build v2.0.9 / versionCode 26 — VALIDADO no AR-SP5 ✅
-Commit: `bdfec23` — preferir NETWORK_PROVIDER (Wi-Fi) sobre GPS em indoor
-
-**VALIDADO NO AR-SP5 em 2026-05-27:**
-- NETWORK_PROVIDER habilitado via `settings put secure location_providers_allowed +network` ✅
-- NETWORK registrado com intervalo 15s (GPS 30s) ✅
-- NETWORK fix aceito: acc=20.9m, 42.0m, 70.2m (todos < 200m) ✅
-- GPS bloqueado quando NETWORK fresco (<5min) ✅
-- Coordenadas NETWORK: lat=-7.205651, lng=-35.885517 (~15m do local correto) ✅
-- OkHttp sendRequest<< confirmado apos cada fix de rede ✅
-- Precisao anterior (v2.0.8): ~150m (GPS A-GPS/celular fake)
-- Precisao atual (v2.0.9): ~15m (Wi-Fi NETWORK_PROVIDER)
-- artifact: gps-pos-apk-35/ (GitHub Actions run 26486993076)
-
-**BUG ABERTO em v2.0.9: device offline com tela apagada (corrigido em v2.0.10)**
-
-**CONFIGURACAO OBRIGATORIA no AR-SP5 (feita 2026-05-27):**
-- Localização → Modo → "Precisao de Local" LIGADA (Wi-Fi + rede movel habilitados)
-- Ou via ADB: `settings put secure location_providers_allowed +network`
-- SEM esta config: NETWORK_PROVIDER fica desabilitado → GPS A-GPS retorna (~150m erro)
-
-### Build v2.0.8 / versionCode 25 — SUPERADO
-Commit: filtro por precisao 100m — GPS ainda errava ~150m (A-GPS fake fix)
-
-### Build v2.0.7 / versionCode 24 — SUPERADO
-Commit: wake lock + IMEI serial + filtro GPS_PROVIDER only (ERRO: bloqueou WiFi)
-
-### Build v2.0.6 / versionCode 23 — VALIDADO no AR-SP5 ✅
-Commit: `29cb872` — memory leak fix: TaskManager.unregisterAllTasksAsync()
-
-**VALIDADO NO AR-SP5 em 2026-05-26 (tarde):**
-- GPS_LOCATION_TASK: 0 ocorrencias no logcat ✅ (era loop de 2s → crash OOM em ~1h)
-- TaskService: "Unregistering all tasks for app com.system.posservice" no boot ✅
-- Heap estavel: Java Heap 5.6MB (era 25MB com leak em 4min) ✅
-- Keepalive HTTP 200 durante cold start GPS ✅
-- GPS fix recebido → keepalive cancelado ✅
-- Location HTTP 201 a cada 30s ✅
-- artifact: gps-pos-apk-31/ (GitHub Actions run 26446744022)
-
-### Build v2.0.5 / versionCode 22 — VALIDADO PARCIALMENTE ✅
-Commit: `97902fa` — age check getLastKnownLocation() (<2min)
-
-**VALIDADO NO AR-SP5 em 2026-05-26:**
-- GPS fix: -7.205660, -35.885527 (12 satelites, 4m accuracy) ✅
-- OkHttp: 2 req a cada 30s (POST /devices + POST /locations) ✅
-- GpsLocationService ativo: Interval 30s, Currently active ✅
-- Boot: BootReceiver → GpsLocationService em 07:06:54 ✅
-- BUG ENCONTRADO: GPS_LOCATION_TASK (Expo legado) loop de 2s → memory leak
-  Heap crescia: 5MB→11MB→19MB→25MB em 4min → corrigido em v2.0.6
-
-### Build v2.0.4 / versionCode 21 — SUPERADO
-Adicionou keepalive a cada 60s durante cold start GPS.
-
-### Build v2.0.3 / versionCode 20 — SUPERADO
-Adicionou sendBootHeartbeat() no onCreate().
-
-### Build v2.0.2 / versionCode 19 — VALIDADO ✅
-Commits: `b67bf35` (IMEI em GpsLocationService + buildDeviceBody + AlarmReceiver)
-
-**VALIDADO NO AR-SP5 em 2026-05-25:**
-- `imei: "861536050094847"` populado no Supabase apos reboot ✅
-- `status: "online"`, coordenadas presentes ✅
-- GpsLocationService rodando (`dumpsys activity services`) ✅
-- Dashboard mostra IMEI + "Primeira localizacao hoje" ✅
-
-**ROOT CAUSE RESOLVIDO (v2.0.0):**
-expo-location tem check em LocationModule.kt: lanca excecao se
-`AppForegroundedSingleton.isForegrounded == false`. No AR-SP5, Android
-pausa a MainActivity em ~554ms (antes do React Native carregar). Isso
-mantinha o singleton como false → GPS sempre bloqueado.
-
-Solucao: **GpsLocationService Java nativo** usa `LocationManager.requestLocationUpdates()`
-diretamente. Nao depende de expo-location nem de MainActivity estar em foreground.
-BootReceiver inicia o servico ANTES de qualquer Activity.
-
-### Historico de builds
-| Build | versionCode | Resultado |
-|---|---|---|
-| Build v2.0.6 | 23 | **BUILDANDO** — TaskManager.unregisterAllTasksAsync() (memory leak fix) |
-| Build v2.0.5 | 22 | **VALIDADO** — age check getLastKnownLocation() (<2min) |
-| Build v2.0.4 | 21 | Superado — keepalive 60s ate GPS fix |
-| Build v2.0.3 | 20 | Superado — sendBootHeartbeat() em onCreate() |
-| Build v2.0.2 | 19 | **VALIDADO** — IMEI em todos os receivers |
-| Build v2.0.1 | 18 | Substituido por v2.0.2 |
-| Build v2.0.0 | 17 | **VALIDADO** — GPS nativo Java completo |
-| Build v1.9.0 | 16 | Parcial — removeu stale check, mas LocationModule.kt ainda bloqueava |
-| Build v1.8.0 | 15 | Parcial — fix timeout, problema mais fundo |
-| Build v1.7.0 | 14 | Parcial — fix tela preta, GPS ainda bloqueado |
-| Build v1.6.0 | 13 | Parcial — BootReceiver fix |
-| Build v1.5.0 | 12 | Parcial — removeu tela ativacao |
-| Build v1.2.0 | 8 | GPS parava com tela off |
-| Build v1.1.1 | 7 | GPS basico funcionando |
-
-### EAS Free — reset em 01/06/2026
-Ate la, builds via GitHub Actions (assembleRelease, ARM64+ARM32)
+- **Em producao na frota inteira**: v2.0.26 / versionCode 43 (mergeada em `main` em 06/11, commit `8854bbd`).
+  29 de ~30 terminais confirmados ativos e reportando.
+- **Em desenvolvimento, branch `v2.0.28-dev`**: fixes de identidade de device (duplicacao),
+  endurecimento do AutoUpdater, DuraGuard. **AINDA NAO LIBERADA PRA FROTA** — essa versao vai
+  ser a que liga o updater remoto automatico (`tracking_enabled`/bump de `version_code` no
+  `latest.json` real) pela primeira vez. Regra do Wallacy: **qualquer duvida ou pendencia aborta
+  a liberacao**. Ver `docs/plans/2026-12-10-auditoria-autoupdater-v2.0.28.md` pro estado exato
+  (o que esta pronto, o que falta, e por que ainda nao foi liberada).
+- `latest.json` real continua congelado (`version_code=1`) de proposito — o AutoUpdater nunca
+  dispara update sozinho ate decisao explicita de liberar.
 
 ---
 
-## ARQUITETURA v2.0.0
+## ARQUITETURA ATUAL (v2.0.28-dev)
 
-**expo-location nao e mais o GPS principal.** GPS via Java nativo ForegroundService.
+Tudo em Java nativo gerado como template literals dentro de `plugins/with-boot-receiver.js`
+(config plugin do Expo — gera as classes e registra no AndroidManifest no `prebuild`). O lado
+JS/React Native (`src/`) so cuida da tela de permissao inicial; **nao participa do rastreio**.
 
-### Arquivos src/ (simplificados)
+### Classes Java (todas em `com.system.posservice`, geradas por `with-boot-receiver.js`)
 
-| Arquivo | Papel |
+| Classe | Papel |
 |---|---|
-| `src/config.ts` | SUPABASE_URL, ANON_KEY (hardcoded), GPS_INTERVAL_MS=30000 |
-| `src/device-id.ts` | getDeviceId() — AndroidId (Settings.Secure.ANDROID_ID) |
-| `src/location-service.ts` | requestPermissions() — apenas solicita permissoes |
-| ~~`src/background-task.ts`~~ | REMOVIDO — GPS agora e Java |
-| ~~`src/heartbeat-service.ts`~~ | REMOVIDO — heartbeat agora e Java |
-| ~~`src/offline-queue.ts`~~ | Ainda existe mas nao e mais usado pelo GPS Java |
+| `DeviceIdentifier` | Resolve e cacheia o serial (IMEI ou ANDROID_ID). Ver secao dedicada abaixo |
+| `LocationStore` | Cache central de "ultima localizacao validada", janela de 15min. Ver secao dedicada |
+| `BootReceiver` | BOOT_COMPLETED + QUICKBOOT_POWERON + **MY_PACKAGE_REPLACED** (reinicio apos update) → sobe `GpsLocationService` |
+| `ShutdownReceiver` | ACTION_SHUTDOWN/ACTION_REBOOT → POST sincrono status=offline, **timeout 1.5s** (de proposito curto — corre contra o Android matando o processo) |
+| `AlarmReceiver` | Watchdog via `AlarmScheduler`, reagenda e verifica se `GpsLocationService` esta vivo |
+| `AlarmScheduler` | `setExactAndAllowWhileIdle` — sobrevive ao Doze |
+| `GpsLocationService` | ForegroundService `START_STICKY`. Heartbeat **permanente a cada 1h em horario ativo** (`HEARTBEAT_INTERVAL_MS`, nao e mais o padrao antigo "a cada 30s ate o 1o fix") + heartbeat especial fora do horario ativo (apos `ACTIVE_END_HOUR=20h`) |
+| `DuraGuard` | Desliga limpeza de apps com tela apagada em aparelhos DuraSpeed (Positivo/MediaTek). **Seguro em qualquer hardware** — sem DuraSpeed, so no-op (ver `/areas/gps-pos-tracker.md`, fechado 10/12) |
+| `AutoUpdater` | Sistema de atualizacao remota. Ver secao dedicada abaixo — **endurecido mas ainda nao validado fisicamente de ponta a ponta** |
+| `InstallReceiver` | Callback do `PackageInstaller` (caminho sem root) — notifica o usuario (sucesso/pendente/falha) |
 
-### index.tsx (simplificado)
-Abre → requestPermissions() com timeout 5s → 500ms pause → finishActivity() → fecha.
-Nao inicia GPS (o Java ja cuidou disso no BootReceiver).
+### `DeviceIdentifier` — resolucao de serial (v2.0.28.1 + v2.0.28.2)
+- Serial e cacheado em `SharedPreferences` na primeira resolucao e **congelado pra sempre** depois
+  disso (v2.0.28.1, commit `1ffaf7a`) — elimina a causa raiz da duplicacao de device no Supabase
+  (upsert usa `on_conflict=serial`; antes, o serial podia trocar sozinho de ANDROID_ID pra IMEI
+  assim que a permissao `READ_PHONE_STATE` ficasse disponivel, criando linha nova a cada troca)
+- `getSerialWithGrace(ctx, maxWaitMs)` (v2.0.28.2, commit `32b03b0`): variante que espera ate 8s
+  (polling 500ms) pelo IMEI antes de aceitar ANDROID_ID como fallback definitivo — evita que um
+  aparelho NOVO perca o IMEI pra sempre so porque a permissao ainda nao foi concedida no exato
+  momento do 1o boot. **Usar SOMENTE em thread de background** (`BootReceiver` via `goAsync`,
+  `GpsLocationService.sendBootHeartbeat()` via `Thread` proprio). `ShutdownReceiver` e
+  `AlarmReceiver` rodam na main thread com orcamento de tempo curto de proposito — continuam
+  usando o `getSerial()` simples/instantaneo, NUNCA adicionar espera bloqueante ali (risco de ANR
+  ou de perder o timeout de 1.5s do desligamento)
+- `isImeiFormat()` existe mas nao e mais chamado em lugar nenhum — codigo morto inofensivo, nao mexer
 
-### Plugins nativos (plugins/)
+### `LocationStore` — cache central de localizacao (substituiu o padrao antigo)
+- Janela de frescor: `MAX_AGE_MS = 15 * 60_000L` (15 minutos)
+- Usado via `LocationStore.getIfFresh()` em TODOS os pontos que precisam de "ultima posicao
+  conhecida" — substitui o padrao antigo documentado neste arquivo ate 31/05 ("`getLastKnownLocation()`
+  com age-check de 2min, repetido em 3 lugares"). Esse padrao antigo **nao existe mais** — nao
+  reintroduzir 3 checks separados, usar sempre o `LocationStore` centralizado
+- `gpsHasFired` / keepalive-que-cancela-no-1o-fix (padrao documentado ate 31/05) tambem **nao existe
+  mais** — foi substituido por heartbeat permanente a cada hora (`HEARTBEAT_INTERVAL_MS`), que roda
+  pra sempre, nao so ate o 1o fix de GPS
 
-| Arquivo | Papel |
-|---|---|
-| `plugins/with-boot-receiver.js` | Cria classes Java + registra no AndroidManifest |
+### Economia de dados moveis (CRITICO — nao reintroduzir o bug antigo)
+- Cada chip: 20MB/mes por terminal, dividido com o sistema de vendas real
+- `MIN_SEND_DIST_M = 200f` — so envia posicao fora do heartbeat se andou pelo menos isso (geofence
+  do painel e 250m; <100m nao ajuda e so gasta dado). Historico: 30m (28/10) → 100m → **200m (02/11,
+  definitivo)** porque o terminal de bancada parado oscilava ate 109m sozinho (GPS indoor deriva
+  60-96m mesmo parado), gerando falsos positivos de movimento
+- Resolveu a crise real de dados medida em campo (terminais chegavam a 340-780MB/mes antes do fix).
+  Testado e validado em producao desde 06/11 — ver `/areas/gps-pos-tracker.md` pra detalhe completo
 
-### Classes Java geradas pelo plugin
-
-| Classe | Intent capturado | Acao |
-|---|---|---|
-| `ImeiModule` | (modulo nativo RN) | Le IMEI via TelephonyManager para dashboard |
-| `ImeiPackage` | (registro do modulo) | Registra ImeiModule no ReactApplication |
-| `BootReceiver` | BOOT_COMPLETED, QUICKBOOT_POWERON | startForegroundService(GpsLocationService) PRIMEIRO, depois MainActivity |
-| `ShutdownReceiver` | ACTION_SHUTDOWN, ACTION_REBOOT | POST sincrono status=offline, timeout 4s |
-| `AlarmReceiver` | com.system.posservice.BACKUP_PING | AlarmScheduler.schedule() PRIMEIRO, depois verifica GpsLocationService vivo |
-| `AlarmScheduler` | (chamado por BootReceiver/AlarmReceiver) | setExactAndAllowWhileIdle a cada 5min (dispara no Doze) |
-| `GpsLocationService` | (ForegroundService START_STICKY) | LocationManager.requestLocationUpdates(GPS, 30s, 0m) → HttpURLConnection → Supabase |
-
-**GpsRestartService REMOVIDO** — nao mais necessario. AlarmReceiver chama startForegroundService diretamente.
-
-### GpsLocationService — comportamento (v2.0.5)
-- `onCreate()`: cria canal de notificacao, `startForeground()` (obrigatorio Android 8+)
-  → chama `sendBootHeartbeat()` — POST imediato status=online t=0 (sem coords se GPS frio)
-  → chama `scheduleKeepalive()` — agenda keepalive a cada 60s ate GPS disparar
-  → chama `startListening()` — LocationManager.requestLocationUpdates(GPS, 30s, 0m)
-- `onStartCommand()`: retorna `START_STICKY` (Android reinicia se OEM matar)
-- `onDestroy()`: cancela keepaliveHandler, para LocationManager
-- `onLocationChanged(loc)`:
-  - Se `gpsHasFired == false`: seta true, cancela keepaliveHandler (GPS fix recebido!)
-  - Dispara thread → HttpURLConnection
-    - `POST /rest/v1/devices?on_conflict=serial` (heartbeat, Prefer: merge-duplicates)
-    - `POST /rest/v1/locations` (coordenada)
-- `sendKeepalive()`: POST status=online + last_seen_at, SEM coords (cold start, sem GPS ainda)
-- Serial: `Settings.Secure.ANDROID_ID`
-- Fallback: `NETWORK_PROVIDER` se GPS desabilitado
-- Notificacao: canal `gps_tracking`, importancia LOW (sem som/vibracao), ongoing=true
-
-**Campos novos (v2.0.4):**
-```java
-private volatile boolean gpsHasFired = false;
-private final android.os.Handler keepaliveHandler =
-    new android.os.Handler(android.os.Looper.getMainLooper());
-```
-
----
-
-## FLUXO COMPLETO v2.0.5
-
-```
-BOOT:
-  BootReceiver → startForegroundService(GpsLocationService)  ← GPS online em <200ms
-  GpsLocationService.onCreate():
-    → sendBootHeartbeat()   ← POST imediato t=0 (status=online, sem coords se GPS frio)
-    → scheduleKeepalive()   ← pings a cada 60s enquanto gpsHasFired == false
-    → startListening()      ← LocationManager.requestLocationUpdates(GPS, 30s, 0m)
-  BootReceiver → AlarmScheduler.schedule() → watchdog 5min
-  BootReceiver → startActivity(MainActivity) → permissoes → finishActivity() em ~1s
-
-DURANTE COLD START GPS (2-7min no AR-SP5):
-  t=0   → sendBootHeartbeat() (status=online, sem coords)
-  t=60s → sendKeepalive() (status=online, sem coords)
-  t=120s → sendKeepalive() ...
-  ...ate GPS disparar
-
-PRIMEIRO GPS FIX (gpsHasFired false → true):
-  onLocationChanged() → cancela keepaliveHandler → gpsHasFired=true
-  → envia coords reais para Supabase
-
-A CADA 30s (GPS ativo):
-  LocationListener.onLocationChanged() → Thread → HttpURLConnection
-  → POST /devices (heartbeat, status=online, coords) → POST /locations (coordenada)
-
-A CADA 5min (watchdog):
-  AlarmReceiver.onReceive() → AlarmScheduler.schedule() (PRIMEIRO — garante chain)
-  → verifica se GpsLocationService vivo
-    SIM → so reagenda
-    NAO → startForegroundService(GpsLocationService) + reagenda
-
-DESLIGAMENTO:
-  ShutdownReceiver → POST status=offline (timeout 4s)
-
-TELA DESLIGADA:
-  GpsLocationService continua (ForegroundService, START_STICKY)
-  Se OEM matar → Android reinicia em segundos (START_STICKY)
-  Se nao reiniciar → AlarmReceiver reinicia em max 5min
-
-getLastKnownLocation() — REGRA CRITICA (v2.0.5):
-  Usado em sendBootHeartbeat(), BootReceiver e AlarmReceiver.
-  SEMPRE verificar idade antes de usar:
-  if (loc != null && (System.currentTimeMillis() - loc.getTime()) < 2 * 60_000L) {
-      // usar coords
-  }
-  Sem age check → coords de sessao anterior (300-500m off) vao para Supabase!
-```
-
----
-
-## PADRAO SUPABASE (CRITICO — nao alterar)
-
-Todas as chamadas de upsert de devices OBRIGAM:
+### Padrao Supabase (CRITICO — nao alterar)
 ```
 URL: /rest/v1/devices?on_conflict=serial
 Header: Prefer: resolution=merge-duplicates,return=representation
 ```
-Sem ?on_conflict=serial na URL → 409 Conflict no segundo heartbeat.
+Sem `?on_conflict=serial` → 409 Conflict no segundo heartbeat. Confirmado presente em 6 pontos de
+upsert no codigo atual (checklist de regressao, 09/12).
 
-GpsLocationService usa `Settings.Secure.ANDROID_ID` como serial.
+### `AutoUpdater` — sistema de atualizacao remota
+Le `latest.json` (via `VERSION_JSON_URL`, que pode ser sobrescrita por
+`app.json → expo.extra.otaTestUrl` pra testes isolados — default sempre a URL real de producao).
+
+**Endurecido em 08/12 (commit `9df7ebf`) apos auditoria** (acima disso, achados de
+`docs/plans/2026-09-25-auditoria-completa.md`):
+1. **Corrida entre os dois caminhos de instalacao** (watcher Magisk root vs `PackageInstaller` com
+   dialogo) — antes rodavam SEMPRE juntos pro mesmo apk. Fix: `isPrivilegedSystemApp()` (checa
+   `ApplicationInfo.FLAG_SYSTEM`) decide qual UM caminho usar, nunca os dois
+2. **Integridade do download** — `apk_sha256` opcional no `latest.json`, conferido apos download;
+   descarta e tenta de novo se nao bater (sem o campo, segue como antes so com aviso)
+3. **UX do caminho sem root** — `InstallReceiver` agora notifica nos 3 casos (sucesso: "Atualizacao
+   concluida, reinicie o terminal" — texto definido pelo Wallacy em 26/09; pendente: abre o dialogo
+   do Android; falha: avisa que vai tentar de novo)
+4. **Sem canario/rollback** — risco estrutural sem solucao de codigo simples: `latest.json` e unico
+   pra frota inteira (nao da pra testar so num terminal sem expor pra todos), e nao existe rollback
+   remoto (so "consertar pra frente" ou reflash fisico). Isso precisa ser uma decisao CONSCIENTE do
+   Wallacy antes de liberar, nao um detalhe tecnico escondido
+
+**Status**: as 3 correcoes de codigo acima estao prontas e verificadas com `javac` real contra stubs
+da API Android (nao so contagem de chaves). **Falta a validacao FISICA de ponta a ponta** (fetch →
+download → confere SHA-256 → escolhe caminho → instala → reinicia → confirma sem duplicar device) —
+bloqueada desde 09/12 por falta de terminal de bancada disponivel. Infra de teste isolada (release
+descartavel, 2 APKs, SHA-256 conferido) ja esta pronta e validada, so falta o passo no aparelho.
+**Isso bloqueia a liberacao da versao pra frota** ate ser feito — ver o doc de auditoria consolidado.
 
 ---
 
-## CREDENCIAIS (hardcoded — correto assim)
+## BUILD — GITHUB ACTIONS (NAO usa EAS)
 
-```
-SUPABASE_URL = 'https://pbzoggfmegmawbnmblpm.supabase.co'
-ANON_KEY     = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...'
-```
-Anon key e publica por design do Supabase. Seguro hardcodar.
-NAO usar .env — EAS Build nao le .env local. URL ficaria undefined no bundle.
+Arquivo: `.github/workflows/build-apk.yml`. So builda/publica Release + sobrescreve `latest.json`
+em push pra `main`/`master` ou via `workflow_dispatch` manual. Push em outras branches (como
+`v2.0.28-dev`) NUNCA builda nem toca no `latest.json` de producao.
 
----
+1. `npm ci`
+2. `npx expo prebuild --platform android --clean` (gera `android/`, roda os plugins)
+3. Configura keystore via secrets do repo (`ANDROID_KEYSTORE_BASE64`)
+4. Script injeta `abiFilters arm64-v8a + armeabi-v7a`
+5. `./gradlew assembleRelease`
+6. Artifact + Release publica + `latest.json` atualizado (so em `main`)
 
-## GITHUB ACTIONS — WORKFLOW DE BUILD
-
-Arquivo: `.github/workflows/build-apk.yml`
-
-1. `npm ci` — instala dependencias
-2. `npx expo prebuild --platform android --clean` — gera pasta android/
-3. Configura keystore de assinatura (secrets do repo)
-4. Script Python: injeta abiFilters arm64-v8a + armeabi-v7a no build.gradle
-5. `./gradlew assembleRelease` — compila APK assinado
-6. Artifact: gps-pos-apk-{numero}/app-release.apk (~65MB)
+`workflow_dispatch` cria Release publica em QUALQUER branch sem checar se e `main` — o
+`AutoUpdater` real sempre le fixo `.../main/latest.json`, entao a frota nunca corre risco so por
+isso, mas cuidado ao gerar builds de teste pra nao sobrescrever uma release publica existente.
 
 ---
 
-## DISPOSITIVOS COMPATIVEIS
+## DISPOSITIVOS CONHECIDOS
 
-| Dispositivo | CPU | Android | Status |
-|---|---|---|---|
-| Smartpos Arny AR-SP5 | ARM64 | 9 | Testado e funcionando v2.0.0 |
-| Sunmi V2 | ARM64 | 7.1+ | Compativel |
-| PDA POS WiFi/BT generico | ARM64 ou ARM32 | 7+ | Compativel |
+| Dispositivo | Android | Observacao |
+|---|---|---|
+| Positivo/O1 | — | Tem DuraSpeed/MediaTek — DuraGuard age de verdade aqui |
+| Smartpos Arny AR-SP5 | 9 | Instabilidade de A-GPS. Sem DuraSpeed — DuraGuard no-op |
+| Sunmi V2 | 7.1.1 | Sem DuraSpeed/MediaTek, sem root funcional (Magisk presente mas `su` negado) — app roda como app comum, nao priv-app. **Terminal de bancada atual** (ate ser levado pra reposicao em 09/12) |
+| CIE2020 | 7.1.2 | GPS quebrado de fabrica (falha Qualcomm IZAT), sem Magisk funcional — considerar substituicao do modelo |
 
-**minSdkVersion**: 24 (Android 7.0)
-
-**Configuracao necessaria no AR-SP5 (uma vez, manual):**
-Configuracoes → Apps → Servicos do Sistema → Bateria → Sem restricao
+`minSdkVersion`: 24 (Android 7.0)
 
 ---
 
 ## REGRAS DESTE PROJETO
 
-- Build sempre de `C:\eas\gps-pos-apk\` (sem acento)
-- Nunca usar `expo prebuild` local — EAS Build cloud e o fluxo correto
-- newArchEnabled: false (expo-location background nao funciona com Nova Arquitetura)
-- Git no cmd, nao powershell (git nao esta no PATH do PowerShell neste ambiente)
-- Commits com acentos: usar arquivo temp `echo msg > commit_msg.txt && git commit -F commit_msg.txt`
-- versionCode deve incrementar a cada novo APK instalado
-- `getLastKnownLocation()` SEMPRE com age check `< 2 * 60_000L` nos 3 lugares: sendBootHeartbeat(), BootReceiver, AlarmReceiver
-- `scheduleKeepalive()` — nunca remover. Cobre o cold start GPS (2-7min no AR-SP5)
-- `gpsHasFired` — flag volatile que cancela keepalive no primeiro onLocationChanged()
-- `TaskManager.unregisterAllTasksAsync()` NO STARTUP — obrigatorio em index.tsx. Sem isso, tasks Expo de versoes anteriores ficam registradas (adb install -r mantem dados do app) e causam memory leak fatal (~1h)
-- NUNCA declarar "pronto" sem evidencia no Supabase (log ou screenshot)
-- `lastNetworkFixTime` — campo volatile em GpsLocationService. Se NETWORK fix fresco (<5min), GPS BLOQUEADO. MediaTek MT6761 usa A-GPS/celular em indoor → reporta 7-8m mas erro real ~150m
-- `NETWORK_PROVIDER interval = 15s` (NET_TIME_MS) — mais rapido que GPS (30s) para manter lastNetworkFixTime fresco
-- Threshold NETWORK: `accuracy > 200f` → rejeita. GPS: `accuracy > 100f` → rejeita (mais restrito)
-- `adb force-stop` coloca app em stopped=true → BootReceiver nao recebe BOOT_COMPLETED no proximo boot. Se usar force-stop, fazer `am start MainActivity` antes de rebotar
-- CONFIGURACAO OBRIGATORIA no dispositivo: Localizacao → Precisao de Local → LIGADA (habilita NETWORK_PROVIDER). Sem isso, localização fica ~150m errada (GPS A-GPS fake). Via ADB: `settings put secure location_providers_allowed +network`
+- Trabalho sempre em branch de dev (`v2.0.28-dev` atualmente), nunca commitar direto em `main`
+- `MIN_SEND_DIST_M` NUNCA deve voltar a ser <200f sem repetir a validacao de campo que justificou
+  o valor atual (ver secao de economia de dados acima)
+- `on_conflict=serial` e `Prefer: resolution=merge-duplicates` OBRIGATORIOS em todo upsert de `devices`
+- Serial do device e CONGELADO apos a 1a resolucao (`SharedPreferences`) — nunca adicionar logica
+  que troque o serial cacheado automaticamente depois disso (reintroduz duplicacao)
+- Espera bloqueante por permissao (`getSerialWithGrace`) SOMENTE em thread de background — nunca em
+  `ShutdownReceiver`/`AlarmReceiver` (rodam na main thread com orcamento de tempo curto de proposito)
+- `ShutdownReceiver` mantem timeout de rede curto (1.5s) — nao aumentar, e pra tentar rodar antes do
+  Android matar o processo no desligamento
+- `LocationStore.getIfFresh()` e a UNICA fonte de "ultima posicao conhecida" — nao reintroduzir
+  `getLastKnownLocation()` solto com age-check proprio em lugares diferentes
+- `AutoUpdater`: nunca rodar os dois caminhos de instalacao (`stageForSilentInstall` +
+  `installApk`) ao mesmo tempo — sempre via `isPrivilegedSystemApp()` escolhendo um so
+- `latest.json` de producao (`version_code`) so deve ser incrementado quando o Wallacy confirmar
+  explicitamente "100% pronto" — qualquer duvida ou pendencia aborta a liberacao (regra dele, 08/12)
+- NUNCA declarar algo "pronto"/"testado" sem evidencia real (log, query no Supabase, `javac` real,
+  teste fisico) — "deveria funcionar" nao conta como testado
+- Build real so via GitHub Actions (push em `main` ou `workflow_dispatch`) — nao existe fluxo EAS
+  ativo neste projeto hoje
 
 ---
 
-## DASHBOARD (repositorio separado)
+## PENDENCIAS CONHECIDAS (nao sao regressao nova, nao corrigir sem pedido)
 
-```
-Local:    C:\Users\walla\OneDrive\Area de Trabalho\gps-pos-tracker-lovable\
-GitHub:   wallacy-adm/gps-pos-tracker
-Deploy:   Vercel (auto-deploy em push na main)
-Stack:    Vite + React + TanStack Router + Tailwind + Supabase
-```
+- Fila HTTP serializada, sem reuso de conexao
+- `ACTIVE_END_HOUR=20` (poderia ser 19h — nunca confirmado como bug real)
+- Silencio de domingo 13h nunca implementado
+- `isIgnoringBatteryOptimizations` nunca reportado ao backend
+- Sem canario/rollback no AutoUpdater (achado estrutural, aceito como risco consciente — ver secao
+  do AutoUpdater acima)
 
-### Login
-- Usuario: `wallacy` | PIN: `170804`
-- Sessao: localStorage com expiracao de 7 dias
-
-### Paginas principais
-- `/login` — tela de login (publica)
-- `/` — lista de todos os POS com status (protegida)
-- `/devices/:id` — detalhe com nome editavel, timeline, mapa (protegida)
-- `/events` — historico de eventos em BRT (protegida)
-- `/settings` — versao do app + logout + campo offline_threshold_minutes (protegida)
-
-Logica online: `last_seen_at < 90 segundos` + setInterval(30s) para re-render.
-Timezone: todas as datas usam `timeZone: 'America/Sao_Paulo'`.
-
-### Commits recentes do dashboard
-| Hash | Descricao |
-|------|-----------|
-| `ca61b9a` | iOS safe area + PWA meta tags + IMEI em alertas + label "Terminais" (2026-05-25) |
-| `10403ab` | Fix timezone BRT + imei: string\|null no types.ts (2026-05-24) |
-
-### Configuracao offline_threshold_minutes
-- Valor correto: **5** (minutos)
-- Editar em: dashboard → pagina `/settings` → campo "Limite offline" → Salvar
-- NUNCA editar direto no supabase.com — usar SEMPRE a pagina /settings do dashboard
+Para o historico tecnico completo (crise de dados, bug de duplicacao de identidade, auditorias
+anteriores), ver `/areas/gps-pos-tracker.md` na memoria do Claude e `docs/plans/` neste repo.
