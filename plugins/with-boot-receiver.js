@@ -1121,14 +1121,27 @@ public class AutoUpdater {
 
     /**
      * So roda no caminho SEM privilegio de sistema (sem Magisk funcionando —
-     * ex: CIE2020). O dialogo nativo do Android ("Serviços do Sistema quer
-     * instalar uma atualizacao") vai aparecer de qualquer jeito assim que
-     * installApk() comitar a sessao — nao da pra evitar nem atrasar isso,
-     * e essa notificacao nao substitui o dialogo. Ela existe pra deixar um
-     * rastro de que uma atualizacao foi tentada (o dialogo sozinho, sem
-     * contexto, pode ser confundido com phishing por quem estiver no balcao
-     * e ser recusado por desconfianca — ver nota pro Wallacy sobre esse
-     * risco continuar existindo mesmo com essa notificacao).
+     * maioria da frota hoje, ~90%). ATUALIZADO 18/12 apos teste fisico real:
+     * a suposicao antiga aqui ("o dialogo vai aparecer de qualquer jeito assim
+     * que installApk() comitar a sessao") estava ERRADA — confirmado em
+     * aparelho real (Arny sem Magisk, 16/12) que a tela de confirmacao do
+     * PackageInstaller pode nunca aparecer, travando a sessao pra sempre em
+     * mPermissionsManuallyAccepted=false, sem excecao, sem log de erro. Causa
+     * mais provavel: o Android restringe iniciar uma Activity a partir de um
+     * contexto que nao esta em primeiro plano (um BroadcastReceiver disparado
+     * por um PendingIntent do sistema nao conta como foreground) — esse app
+     * nao tem nenhuma Activity visivel (disfarçado, 100% headless), entao
+     * nunca ha um primeiro plano pra "emprestar". Fabricantes chineses (Arny,
+     * etc.) costumam ser ainda mais agressivos que o Android puro nessa
+     * restricao. O FIX real esta em InstallReceiver (abaixo): alem de tentar
+     * o startActivity() direto, ele agora SEMPRE tambem posta uma notificacao
+     * tocavel com o Intent de confirmacao como contentIntent — tocar numa
+     * notificacao e a UNICA forma garantida de abrir uma Activity a partir de
+     * segundo plano, em qualquer versao/fabricante de Android, sem excecao
+     * conhecida. Esta notificacao (notifyUpdateAvailable) continua existindo
+     * so pra avisar que uma atualizacao foi detectada ANTES do download/commit
+     * terminar; quem efetivamente destrava a instalacao e a notificacao
+     * tocavel postada pelo InstallReceiver quando a sessao fica pendente.
      */
     private static void notifyUpdateAvailable(Context ctx) {
         try {
@@ -1293,10 +1306,12 @@ const INSTALL_RECEIVER_JAVA = `package com.system.posservice;
 
 import android.app.Notification;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.os.Build;
 import android.util.Log;
 
 public class InstallReceiver extends BroadcastReceiver {
@@ -1333,12 +1348,51 @@ public class InstallReceiver extends BroadcastReceiver {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) {
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                context.startActivity(confirm);
+                // v2.0.28.3 (18/12): tentativa direta primeiro — funciona em alguns
+                // aparelhos/versoes e evita precisar de toque. So otimista: NUNCA confiar
+                // que isso sozinho basta (confirmado falhar em silencio, sem excecao, em
+                // teste fisico real 16/12 num Arny sem Magisk).
+                try {
+                    context.startActivity(confirm);
+                } catch (Exception e) {
+                    Log.w(TAG, "startActivity direto falhou: " + e.getMessage());
+                }
+                // Fallback GARANTIDO: notificacao tocavel com o mesmo Intent como
+                // contentIntent. Tocar numa notificacao e a unica forma de abrir uma
+                // Activity a partir de segundo plano sem excecao conhecida, em qualquer
+                // versao/fabricante de Android — e o motivo real pelo qual o terminal de
+                // bancada sem Magisk travava pra sempre antes desta correcao.
+                postInstallConfirmNotification(context, confirm);
             }
         } else {
             String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             Log.w(TAG, "Auto-update falhou status=" + status + " msg=" + msg);
             notify(context, "Atualizacao nao concluida", "Tentando de novo mais tarde.");
+        }
+    }
+
+    // v2.0.28.3 (18/12): caminho GARANTIDO de abrir a tela de confirmacao do Android a
+    // partir de segundo plano — ver nota de causa raiz em AutoUpdater.notifyUpdateAvailable().
+    // Reusa o id 9100 (substitui a notificacao generica "uma tela vai pedir confirmacao").
+    private void postInstallConfirmNotification(Context ctx, Intent confirm) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            int flags = (Build.VERSION.SDK_INT >= 23)
+                ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                : PendingIntent.FLAG_UPDATE_CURRENT;
+            PendingIntent tapIntent = PendingIntent.getActivity(ctx, 98, confirm, flags);
+            Notification n = new Notification.Builder(ctx, "gps_tracking")
+                .setContentTitle("Atualizacao do sistema")
+                .setContentText("Toque aqui para concluir a atualizacao.")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentIntent(tapIntent)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .build();
+            nm.notify(9100, n);
+        } catch (Exception e) {
+            Log.w(TAG, "postInstallConfirmNotification falhou: " + e.getMessage());
         }
     }
 }
@@ -1509,6 +1563,11 @@ public class GpsLocationService extends Service {
     private volatile android.location.Location lastKnownLocation = null; // ultimo fix recebido
     private volatile long     lastSentTime        = 0L;     // evita heartbeats redundantes
     private volatile android.location.Location lastSentLocation = null; // ultima posicao REALMENTE enviada (v2.0.26) — base do filtro de economia de dado
+    // v2.0.28.3 (18/12, pedido explicito do Wallacy): true enquanto o envio por localizacao
+    // esta suspenso (silencio noturno OU interruptor remoto desligado). Quando volta a false
+    // (motivo some), forca o PROXIMO fix a furar o filtro de 200m, igual ao 1o envio apos
+    // reiniciar o processo ja furava (lastSentLocation==null) — ver locationSendAllowed().
+    private volatile boolean nightSilenceWasActive = false;
     private static final float MIN_SEND_DIST_M = 200f; // v2.0.26 (02/11): era 100m; bancada parada oscilou ate 109m (4 falsos em 36h) - 200m fica abaixo do raio 250m do painel. Antes (28/10): era 30m. GPS indoor deriva 60-96m parado; geofence do painel e 250m, entao <100m nao ajuda e gasta dado. So envia fora do heartbeat se andou pelo menos isso
     // v2.0.26 item C (26/10, aprovado): histerese anti ping-pong torre x GPS.
     // Fix de torre (acc ~200m) e GPS divergem ~1km e alternam, gerando "movimento" falso
@@ -1885,7 +1944,23 @@ public class GpsLocationService extends Service {
         } else if (!isActiveWindow()) {
             motivo = "silencio noturno";
         }
-        if (motivo == null) return true;
+        if (motivo == null) {
+            // v2.0.28.3: acabou de sair do silencio noturno (ou do interruptor religou) com
+            // o terminal ja ligado. Sem isso, o painel podia ficar com a posicao de ANTES do
+            // silencio por ate ~15min (granularidade do heartbeat, scheduleHeartbeat()) ou ate
+            // o terminal andar 200m de verdade — o fix do onLocationChanged (a cada ~30s) ficava
+            // bloqueado pelo filtro de distancia porque lastSentLocation ainda era o envio de
+            // antes de dormir. Zerar lastSentLocation aqui faz moveConfirmed() tratar o PROXIMO
+            // fix como "primeiro envio" (igual already acontece apos reiniciar o processo) e
+            // mandar na hora, em vez de esperar o heartbeat.
+            if (nightSilenceWasActive) {
+                nightSilenceWasActive = false;
+                lastSentLocation = null;
+                Log.i(TAG, "Saiu do silencio/interruptor religado - forcando envio imediato da proxima posicao");
+            }
+            return true;
+        }
+        nightSilenceWasActive = true;
         long agora = System.currentTimeMillis();
         if (agora - lastGateLogMs > 10 * 60 * 1000L) {
             lastGateLogMs = agora;
