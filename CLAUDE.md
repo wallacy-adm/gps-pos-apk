@@ -122,12 +122,22 @@ Le `latest.json` (via `VERSION_JSON_URL`, que pode ser sobrescrita por
    remoto (so "consertar pra frente" ou reflash fisico). Isso precisa ser uma decisao CONSCIENTE do
    Wallacy antes de liberar, nao um detalhe tecnico escondido
 
-**Status**: as 3 correcoes de codigo acima estao prontas e verificadas com `javac` real contra stubs
-da API Android (nao so contagem de chaves). **Falta a validacao FISICA de ponta a ponta** (fetch →
-download → confere SHA-256 → escolhe caminho → instala → reinicia → confirma sem duplicar device) —
-bloqueada desde 09/12 por falta de terminal de bancada disponivel. Infra de teste isolada (release
-descartavel, 2 APKs, SHA-256 conferido) ja esta pronta e validada, so falta o passo no aparelho.
-**Isso bloqueia a liberacao da versao pra frota** ate ser feito — ver o doc de auditoria consolidado.
+**Status (atualizado 18/12)**: teste fisico de ponta a ponta JA FEITO nos 2 caminhos, em 2 aparelhos
+reais diferentes:
+- **Caminho SEM Magisk (installApk/PackageInstaller)**: FALHOU no teste de 16/12 — a sessao ficava
+  presa pra sempre em `mPermissionsManuallyAccepted=false`, a tela de confirmacao nunca aparecia.
+  Causa provavel: `context.startActivity()` chamado de dentro de um `BroadcastReceiver` (contexto
+  fora de primeiro plano) e silenciosamente bloqueado pelo Android nesse app (headless, sem Activity
+  visivel). **Fix commitado 18/12 (commit `599da4e`)**: `InstallReceiver` agora SEMPRE tambem posta
+  uma notificacao tocavel com o Intent de confirmacao como `contentIntent` (tocar notificacao e
+  garantido em qualquer versao/fabricante). **Verificado so com `javac` real contra stubs + harness
+  isolado — AINDA NAO validado fisicamente de novo no aparelho.** Nao declarar "resolvido" sem repetir
+  o teste de 16/12 com esse build novo.
+- **Caminho COM Magisk (stageForSilentInstall + watcher root)**: SUCESSO TOTAL no teste de 17/12 —
+  instalacao 100% silenciosa, zero interacao, confirmado via `dumpsys package` e Supabase.
+
+**Isso ainda bloqueia a liberacao da versao pra frota** ate o fix do caminho sem-root ser validado
+fisicamente — ver `/areas/gps-pos-tracker.md` na memoria do Claude pro historico completo dos 2 testes.
 
 ---
 
