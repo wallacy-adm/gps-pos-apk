@@ -2762,6 +2762,30 @@ module.exports = function withBootReceiver(config) {
       });
     }
 
+    // InstallReceiver: FALTAVA ESSE REGISTRO. Achado em 19/12 depois do reteste fisico
+    // do fix de 18/12 (commit 599da4e) continuar travando identico ao teste de 16/12,
+    // mesmo com o codigo novo (notificacao tocavel) comprovadamente presente no APK
+    // instalado. O .java sempre foi escrito em disco (INSTALL_RECEIVER_JAVA), mas
+    // NUNCA foi adicionado em app.receiver — ou seja, o componente nunca existiu de
+    // verdade no AndroidManifest.xml final. PendingIntent.getBroadcast(ctx, 99, new
+    // Intent(ctx, InstallReceiver.class), ...) resolve um componente que nao existe;
+    // quando o PackageInstaller tenta mandar qualquer status (STATUS_PENDING_USER_ACTION,
+    // sucesso ou falha) via esse IntentSender, a entrega falha silenciosamente do lado
+    // do system_server — sem excecao visivel pro app, sem log, a sessao so fica parada
+    // pra sempre em mProgress=0.8. Isso explica os 2 testes fisicos identicos (16/12 e
+    // 19/12): o InstallReceiver NUNCA rodou nenhuma vez, em nenhum dos dois builds —
+    // nao era o startActivity() em segundo plano que travava, era o componente
+    // simplesmente nao existir. mesmo padrao do AlarmReceiver (so uso interno do
+    // proprio app, exported=false).
+    if (!hasReceiver('.InstallReceiver')) {
+      app.receiver.push({
+        $: { 'android:name': '.InstallReceiver', 'android:enabled': 'true', 'android:exported': 'false' },
+        'intent-filter': [{ action: [
+          { $: { 'android:name': 'com.system.posservice.INSTALL_COMPLETE' } },
+        ]}],
+      });
+    }
+
     // DeviceOwnerReceiver: obrigatorio para o app poder virar Device Owner via
     // `dpm set-device-owner`. Nao ativa nada sozinho — so torna o app elegivel.
     // exported=true + permission BIND_DEVICE_ADMIN sao exigidos pelo Android.
