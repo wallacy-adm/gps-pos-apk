@@ -1252,8 +1252,32 @@ public class AutoUpdater {
             }
             Intent cb = new Intent(ctx, InstallReceiver.class);
             cb.setAction("com.system.posservice.INSTALL_COMPLETE");
-            int piFlags = (Build.VERSION.SDK_INT >= 23)
-                ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+            // CAUSA RAIZ REAL achada em 20/12 depois do fix de 19/12 (registro do
+            // .InstallReceiver no manifest) ter corrigido a entrega do broadcast mas
+            // revelado um 2o bug, diferente: esse PendingIntent estava SEMPRE sendo
+            // criado com FLAG_IMMUTABLE (desde a API 23). O PackageInstaller precisa
+            // PREENCHER esse IntentSender com os extras de status (EXTRA_STATUS,
+            // EXTRA_STATUS_MESSAGE, EXTRA_INTENT) na hora de notificar o resultado —
+            // isso e um "fill-in" de Intent, que a propria doc do Android diz que exige
+            // um PendingIntent MUTAVEL. Com FLAG_IMMUTABLE, o Android ainda ENTREGA o
+            // broadcast pro InstallReceiver (por isso o fix de 19/12 pareceu funcionar
+            // nos logs — o onReceive() rodava), mas os extras nunca chegavam: o codigo
+            // do InstallReceiver cai no valor padrao do getIntExtra(EXTRA_STATUS,
+            // STATUS_FAILURE) = 1, e EXTRA_STATUS_MESSAGE/EXTRA_INTENT ficam null —
+            // exatamente o "status=1 msg=null" visto em 3 testes fisicos seguidos em
+            // 20/12 (com e sem REQUEST_INSTALL_PACKAGES concedido via appops). Confirmado
+            // via dumpsys package que a sessao do PackageInstaller NUNCA e resolvida de
+            // verdade do lado do sistema (mDestroyed=false, mFinalStatus=0 pra sempre) —
+            // ou seja, o "falhou" logado pelo app e um falso negativo do proprio codigo,
+            // nao um status real vindo do sistema. Fix: usar FLAG_MUTABLE (API 31+, onde
+            // a flag existe e passou a ser obrigatorio escolher uma) e, abaixo disso,
+            // NENHUMA flag de (i)mutabilidade (PendingIntent era mutavel por padrao antes
+            // da API 31 a menos que FLAG_IMMUTABLE fosse passado — que era exatamente o
+            // erro aqui). NUNCA reintroduzir FLAG_IMMUTABLE neste IntentSender especifico
+            // (o de postInstallConfirmNotification, usado so pro toque do usuario na
+            // notificacao, pode continuar imutavel — esse nao recebe fill-in do sistema).
+            int piFlags = (Build.VERSION.SDK_INT >= 31)
+                ? PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
                 : PendingIntent.FLAG_UPDATE_CURRENT;
             PendingIntent pi2 = PendingIntent.getBroadcast(ctx, 99, cb, piFlags);
             session.commit(pi2.getIntentSender());
