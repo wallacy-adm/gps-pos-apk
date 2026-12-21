@@ -1276,10 +1276,25 @@ public class AutoUpdater {
             // erro aqui). NUNCA reintroduzir FLAG_IMMUTABLE neste IntentSender especifico
             // (o de postInstallConfirmNotification, usado so pro toque do usuario na
             // notificacao, pode continuar imutavel — esse nao recebe fill-in do sistema).
+            // Teste fisico de 21/12 com o fix acima (so trocar a flag) reproduziu o
+            // travamento ORIGINAL (mProgress=0.8 pra sempre, sem nenhum onReceive() —
+            // nem o "falhou status=1" visto antes). Causa provavel: todo teste anterior
+            // (varias sessoes de teste, dias diferentes) sempre pediu esse PendingIntent
+            // com o MESMO requestCode (99) e FLAG_UPDATE_CURRENT — e esse codigo/flag so
+            // ATUALIZA os extras de um PendingIntent JA CACHEADO pelo sistema pro mesmo
+            // uid+requestCode+Intent base; a mutabilidade e fixada na CRIACAO do token e
+            // o Android nao promete trocar isso so por pedir flags diferentes depois. Ou
+            // seja: o token com requestCode=99 criado em testes bem anteriores (quando o
+            // codigo so existia como FLAG_IMMUTABLE) pode ter continuado imutavel por
+            // baixo dos panos mesmo com este fix. Pra eliminar qualquer resquicio de
+            // identidade antiga: requestCode novo (nunca usado em nenhum teste anterior)
+            // + FLAG_CANCEL_CURRENT (cancela/descarta qualquer PendingIntent antigo com
+            // essa identidade e forca o sistema a criar um token novo do zero, com a
+            // mutabilidade que pedimos agora).
             int piFlags = (Build.VERSION.SDK_INT >= 31)
-                ? PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
-                : PendingIntent.FLAG_UPDATE_CURRENT;
-            PendingIntent pi2 = PendingIntent.getBroadcast(ctx, 99, cb, piFlags);
+                ? PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
+                : PendingIntent.FLAG_CANCEL_CURRENT;
+            PendingIntent pi2 = PendingIntent.getBroadcast(ctx, 1099, cb, piFlags);
             session.commit(pi2.getIntentSender());
             Log.i(TAG, "Sessao de instalacao submetida");
         } catch (Exception e) {
