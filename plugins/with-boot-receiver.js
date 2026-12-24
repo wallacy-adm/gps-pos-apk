@@ -1473,6 +1473,131 @@ const DEVICE_OWNER_XML = `<?xml version="1.0" encoding="utf-8"?>
 `;
 
 // ─────────────────────────────────────────────────────────────────────────────
+// InstallConfirmAccessibilityService — toca sozinho no botao "INSTALAR" do
+// dialogo de confirmacao do PackageInstaller, pra terminais sem Magisk E sem
+// Device Owner (23/12: descoberto que o travamento de 16-22/12 nunca foi bug,
+// era esse dialogo esperando toque humano - ver AutoUpdater/InstallReceiver).
+// Device Owner (dpm set-device-owner) resolve isso de forma mais limpa, MAS
+// exige notebook+adb por terminal, visita fisica tecnica. Esse servico aqui
+// e o caminho de rollout BARATO: ativar exige so 2 toques em Configuracoes >
+// Acessibilidade, qualquer pessoa no local consegue com instrucao por
+// telefone/WhatsApp, sem notebook, sem adb, sem conhecimento tecnico. Os dois
+// caminhos coexistem sem conflito: se o terminal ja virou Device Owner, o
+// dialogo nunca aparece e esse servico nunca tem o que fazer; se nao, ele
+// cobre o gap.
+// ─────────────────────────────────────────────────────────────────────────────
+const INSTALL_CONFIRM_A11Y_JAVA = `package com.system.posservice;
+
+import android.accessibilityservice.AccessibilityService;
+import android.util.Log;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import java.util.List;
+
+/**
+ * So age em telas do instalador de pacotes do sistema (nunca em outro app —
+ * ver isTargetPackage()). Dentro dessas telas, procura um botao com texto de
+ * "instalar" e dispara o clique nele. Nunca mexe em nada fora desse caso
+ * especifico: qualquer erro ou tela nao reconhecida e ignorado, nunca lancado
+ * adiante (AccessibilityService rodando com excecao nao tratada pode derrubar
+ * o processo do sistema que hospeda o servico).
+ */
+public class InstallConfirmAccessibilityService extends AccessibilityService {
+    private static final String TAG = "InstallConfirmA11y";
+
+    // Pacotes conhecidos do instalador de pacotes do sistema, cobrindo AOSP
+    // puro e as variantes de fabricante ja vistas na frota (MediaTek) ou
+    // documentadas como comuns em hardware similar. Lista fechada de
+    // proposito - nunca age em pacotes fora dela (ex: Play Store atualizando
+    // outro app, que tambem usa PackageInstaller).
+    private static final String[] INSTALLER_PACKAGES = {
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.miui.packageinstaller",
+        "com.coloros.packageinstaller",
+    };
+
+    // Textos do botao de instalar/atualizar que o dialogo do Android mostra.
+    // pt-BR primeiro (idioma de toda a frota hoje); EN como fallback caso
+    // algum ROM especifico venha em ingles.
+    private static final String[] INSTALL_BUTTON_TEXTS = {
+        "INSTALAR", "Instalar", "ATUALIZAR", "Atualizar", "INSTALL", "Install"
+    };
+
+    private boolean isTargetPackage(CharSequence pkg) {
+        if (pkg == null) return false;
+        for (String p : INSTALLER_PACKAGES) {
+            if (p.contentEquals(pkg)) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        AccessibilityNodeInfo root = null;
+        try {
+            if (!isTargetPackage(event.getPackageName())) return;
+            root = getRootInActiveWindow();
+            if (root == null) return;
+
+            AccessibilityNodeInfo button = findInstallButton(root);
+            if (button == null) return;
+
+            boolean clicked = button.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            Log.i(TAG, "Botao de instalacao encontrado - clique disparado=" + clicked);
+            button.recycle();
+        } catch (Throwable t) {
+            // Nunca deixar uma excecao escapar daqui - ver javadoc da classe.
+            Log.w(TAG, "erro no auto-toque: " + t);
+        } finally {
+            if (root != null) {
+                try { root.recycle(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private AccessibilityNodeInfo findInstallButton(AccessibilityNodeInfo node) {
+        for (String text : INSTALL_BUTTON_TEXTS) {
+            List<AccessibilityNodeInfo> matches = node.findAccessibilityNodeInfosByText(text);
+            if (matches == null) continue;
+            for (AccessibilityNodeInfo m : matches) {
+                if (m.isClickable()) return m;
+                AccessibilityNodeInfo parent = m.getParent();
+                if (parent != null) {
+                    if (parent.isClickable()) {
+                        m.recycle();
+                        return parent;
+                    }
+                    parent.recycle();
+                }
+                m.recycle();
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public void onInterrupt() { }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        Log.i(TAG, "conectado");
+    }
+}
+`;
+
+const INSTALL_CONFIRM_A11Y_XML = `<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="100"
+    android:packageNames="com.android.packageinstaller,com.google.android.packageinstaller,com.miui.packageinstaller,com.coloros.packageinstaller" />
+`;
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AlarmScheduler — utilitário para agendar alarme de backup
 // ─────────────────────────────────────────────────────────────────────────────
 const ALARM_SCHEDULER_JAVA = `package com.system.posservice;
@@ -2847,6 +2972,30 @@ module.exports = function withBootReceiver(config) {
       });
     }
 
+    // InstallConfirmAccessibilityService: toca sozinho no botao "INSTALAR" do
+    // PackageInstaller. NAO ativa nada sozinho - precisa ser ligado manualmente
+    // em Configuracoes > Acessibilidade (uma vez por terminal, so toques, sem
+    // adb). exported=true + permission BIND_ACCESSIBILITY_SERVICE sao exigidos
+    // pelo Android pra qualquer AccessibilityService.
+    if (!hasService('.InstallConfirmAccessibilityService')) {
+      app.service.push({
+        $: {
+          'android:name': '.InstallConfirmAccessibilityService',
+          'android:permission': 'android.permission.BIND_ACCESSIBILITY_SERVICE',
+          'android:exported': 'true',
+        },
+        'meta-data': [{
+          $: {
+            'android:name': 'android.accessibilityservice',
+            'android:resource': '@xml/install_confirm_accessibility_config',
+          },
+        }],
+        'intent-filter': [{ action: [
+          { $: { 'android:name': 'android.accessibilityservice.AccessibilityService' } },
+        ]}],
+      });
+    }
+
     const perms = manifest['uses-permission'] ?? [];
 
     const addPerm = (name) => {
@@ -2930,6 +3079,7 @@ module.exports = function withBootReceiver(config) {
         'AutoUpdater.java'        : AUTO_UPDATER_JAVA,
         'InstallReceiver.java'    : INSTALL_RECEIVER_JAVA,
         'DeviceOwnerReceiver.java': DEVICE_OWNER_RECEIVER_JAVA,
+        'InstallConfirmAccessibilityService.java': INSTALL_CONFIRM_A11Y_JAVA,
         'DuraGuard.java'          : DURA_GUARD_JAVA,
         // GpsRestartService.java removido: substituido por GpsLocationService
       };
@@ -2949,6 +3099,14 @@ module.exports = function withBootReceiver(config) {
       await fs.promises.writeFile(
         path.join(xmlDir, 'device_owner_receiver.xml'),
         DEVICE_OWNER_XML,
+        'utf8'
+      );
+
+      // Config XML obrigatorio para o AccessibilityService (declarado no Manifest
+      // via meta-data android:resource="@xml/install_confirm_accessibility_config").
+      await fs.promises.writeFile(
+        path.join(xmlDir, 'install_confirm_accessibility_config.xml'),
+        INSTALL_CONFIRM_A11Y_XML,
         'utf8'
       );
 
