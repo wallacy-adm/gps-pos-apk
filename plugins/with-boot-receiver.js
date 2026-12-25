@@ -2995,8 +2995,12 @@ module.exports = function withBootReceiver(config) {
     // DebugClearDeviceOwnerReceiver: APENAS BANCADA, ver comentario na definicao
     // de DEBUG_CLEAR_DEVICE_OWNER_JAVA. Nao mergear em v2.0.28-dev nem main.
     if (!hasReceiver('.DebugClearDeviceOwnerReceiver')) {
+      // exported=true (diferente do InstallReceiver): testado em 25/12, o shell
+      // do adb (uid=2000) leva "Permission Denial: ... is not exported" ao tentar
+      // -n num receiver exported=false, mesmo so com targeting explicito. So
+      // existe porque essa branch e descartavel/bancada, nunca vai pra frota.
       app.receiver.push({
-        $: { 'android:name': '.DebugClearDeviceOwnerReceiver', 'android:enabled': 'true', 'android:exported': 'false' },
+        $: { 'android:name': '.DebugClearDeviceOwnerReceiver', 'android:enabled': 'true', 'android:exported': 'true' },
         'intent-filter': [{ action: [
           { $: { 'android:name': 'com.system.posservice.DEBUG_CLEAR_DEVICE_OWNER' } },
         ]}],
