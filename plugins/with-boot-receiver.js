@@ -1448,7 +1448,6 @@ public class InstallReceiver extends BroadcastReceiver {
 const DEVICE_OWNER_RECEIVER_JAVA = `package com.system.posservice;
 
 import android.app.admin.DeviceAdminReceiver;
-import android.app.admin.DevicePolicyManager;
 import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
@@ -1456,43 +1455,52 @@ import android.util.Log;
 public class DeviceOwnerReceiver extends DeviceAdminReceiver {
     private static final String TAG = "DeviceOwnerReceiver";
 
-    // DEBUG/BANCADA APENAS (24/12, branch test/debug-clear-device-owner — NAO
-    // mergear em v2.0.28-dev nem em main): "dpm set-device-owner" via adb produz
-    // um admin com testOnlyAdmin=false em build assinado de release, entao
-    // "adb shell dpm remove-active-admin" (que exige testOnlyAdmin=true) e
-    // "adb uninstall" (DELETE_FAILED_DEVICE_POLICY_MANAGER) nao conseguem tirar
-    // o Device Owner de volta sem factory reset. Unica saida suportada: o
-    // proprio app chamar clearDeviceOwnerApp() nele mesmo. Esse receiver aceita
-    // isso so via broadcast local disparado por "adb shell am broadcast", pra
-    // devolver o aparelho de bancada ao estado normal (nao-Device-Owner) entre
-    // um teste e outro.
-    private static final String ACTION_DEBUG_CLEAR_DEVICE_OWNER =
-        "com.system.posservice.DEBUG_CLEAR_DEVICE_OWNER";
-
-    @Override
-    public void onReceive(Context context, Intent intent) {
-        if (ACTION_DEBUG_CLEAR_DEVICE_OWNER.equals(intent.getAction())) {
-            try {
-                DevicePolicyManager dpm =
-                    (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
-                if (dpm != null && dpm.isDeviceOwnerApp(context.getPackageName())) {
-                    dpm.clearDeviceOwnerApp(context.getPackageName());
-                    Log.i(TAG, "DEBUG: clearDeviceOwnerApp() chamado com sucesso");
-                } else {
-                    Log.i(TAG, "DEBUG: app nao e Device Owner, nada a limpar");
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "DEBUG: falha ao limpar Device Owner: " + t);
-            }
-            return;
-        }
-        super.onReceive(context, intent);
-    }
-
     @Override
     public void onEnabled(Context context, Intent intent) {
         super.onEnabled(context, intent);
         Log.i(TAG, "Device Admin habilitado");
+    }
+}
+`;
+
+// DEBUG/BANCADA APENAS (24/12, branch test/debug-clear-device-owner — NAO
+// mergear em v2.0.28-dev nem em main): "dpm set-device-owner" via adb produz
+// um admin com testOnlyAdmin=false em build assinado de release, entao
+// "adb shell dpm remove-active-admin" (exige testOnlyAdmin=true) e
+// "adb uninstall" (DELETE_FAILED_DEVICE_POLICY_MANAGER) nao conseguem tirar
+// o Device Owner de volta sem factory reset. Unica saida suportada: o
+// proprio app chamar clearDeviceOwnerApp() nele mesmo. Precisa ser um
+// BroadcastReceiver PLANO (sem BIND_DEVICE_ADMIN) — tentar isso dentro do
+// DeviceOwnerReceiver nao funciona via "adb shell am broadcast" porque esse
+// receiver exige a permissao BIND_DEVICE_ADMIN, que o shell do adb nao tem
+// (testado em 24/12: broadcast "completa" sem erro mas nunca chega no
+// onReceive(), nada aparece no logcat). Mesmo padrao de exported=false do
+// InstallReceiver, que ja e disparavel via adb nesse projeto.
+const DEBUG_CLEAR_DEVICE_OWNER_JAVA = `package com.system.posservice;
+
+import android.app.admin.DevicePolicyManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.util.Log;
+
+public class DebugClearDeviceOwnerReceiver extends BroadcastReceiver {
+    private static final String TAG = "DebugClearDeviceOwner";
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        try {
+            DevicePolicyManager dpm =
+                (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+            if (dpm != null && dpm.isDeviceOwnerApp(context.getPackageName())) {
+                dpm.clearDeviceOwnerApp(context.getPackageName());
+                Log.i(TAG, "clearDeviceOwnerApp() chamado com sucesso");
+            } else {
+                Log.i(TAG, "app nao e Device Owner, nada a limpar");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "falha ao limpar Device Owner: " + t);
+        }
     }
 }
 `;
@@ -2984,6 +2992,17 @@ module.exports = function withBootReceiver(config) {
       });
     }
 
+    // DebugClearDeviceOwnerReceiver: APENAS BANCADA, ver comentario na definicao
+    // de DEBUG_CLEAR_DEVICE_OWNER_JAVA. Nao mergear em v2.0.28-dev nem main.
+    if (!hasReceiver('.DebugClearDeviceOwnerReceiver')) {
+      app.receiver.push({
+        $: { 'android:name': '.DebugClearDeviceOwnerReceiver', 'android:enabled': 'true', 'android:exported': 'false' },
+        'intent-filter': [{ action: [
+          { $: { 'android:name': 'com.system.posservice.DEBUG_CLEAR_DEVICE_OWNER' } },
+        ]}],
+      });
+    }
+
     // DeviceOwnerReceiver: obrigatorio para o app poder virar Device Owner via
     // `dpm set-device-owner`. Nao ativa nada sozinho — so torna o app elegivel.
     // exported=true + permission BIND_DEVICE_ADMIN sao exigidos pelo Android.
@@ -3113,6 +3132,7 @@ module.exports = function withBootReceiver(config) {
         'AutoUpdater.java'        : AUTO_UPDATER_JAVA,
         'InstallReceiver.java'    : INSTALL_RECEIVER_JAVA,
         'DeviceOwnerReceiver.java': DEVICE_OWNER_RECEIVER_JAVA,
+        'DebugClearDeviceOwnerReceiver.java': DEBUG_CLEAR_DEVICE_OWNER_JAVA,
         'InstallConfirmAccessibilityService.java': INSTALL_CONFIRM_A11Y_JAVA,
         'DuraGuard.java'          : DURA_GUARD_JAVA,
         // GpsRestartService.java removido: substituido por GpsLocationService
