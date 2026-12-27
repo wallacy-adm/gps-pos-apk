@@ -45,18 +45,17 @@ public class DeviceIdentifier {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String cached = prefs.getString(KEY_SERIAL, null);
 
+        // hotfix/device-serial-dedup (27/12, cherry-pick do fix ja validado em
+        // v2.0.28-dev commit 1ffaf7a): NAO migra mais o serial em cache pra IMEI
+        // depois da primeira gravacao. Essa auto-migracao (removida aqui) era a
+        // causa raiz real da duplicacao de device no Supabase: como o upsert usa
+        // on_conflict=serial, TROCAR o valor do serial em qualquer momento depois
+        // do 1o heartbeat sempre cria uma linha NOVA no banco, nunca atualiza a
+        // antiga — e essa troca podia acontecer a qualquer momento (cada chamador
+        // nativo roda em processo/timing proprio, e a permissao READ_PHONE_STATE
+        // podia ficar disponivel pra um chamador antes do outro). Fix real: uma
+        // vez cacheado (IMEI ou ANDROID_ID), o serial NUNCA MAIS muda sozinho.
         if (cached != null && !cached.isEmpty()) {
-            // Migracao automatica: se o serial em cache nao e IMEI (ex: ANDROID_ID hex),
-            // tenta obter o IMEI. Se disponivel, atualiza o cache para usar IMEI.
-            // Isso corrige dispositivos instalados com versoes antigas que cachearam ANDROID_ID.
-            if (!isImeiFormat(cached)) {
-                String imei = readImei(ctx);
-                if (imei != null) {
-                    android.util.Log.i("DeviceIdentifier", "Migrando serial " + cached + " -> IMEI " + imei);
-                    prefs.edit().putString(KEY_SERIAL, imei).apply();
-                    return imei;
-                }
-            }
             return cached;
         }
 
