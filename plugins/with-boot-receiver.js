@@ -1295,6 +1295,15 @@ public class AutoUpdater {
                 ? PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_CANCEL_CURRENT
                 : PendingIntent.FLAG_CANCEL_CURRENT;
             PendingIntent pi2 = PendingIntent.getBroadcast(ctx, 1099, cb, piFlags);
+            // Tela bloqueada/apagada = dialogo invisivel pro InstallConfirmAccessibilityService.
+            try {
+                Intent wake = new Intent(ctx, WakeUnlockActivity.class);
+                wake.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                ctx.startActivity(wake);
+                Thread.sleep(4000L); // ja estamos numa thread de fundo
+            } catch (Throwable t) {
+                Log.w(TAG, "WakeUnlockActivity falhou (segue a instalacao): " + t);
+            }
             session.commit(pi2.getIntentSender());
             Log.i(TAG, "Sessao de instalacao submetida");
         } catch (Exception e) {
@@ -1595,6 +1604,85 @@ const INSTALL_CONFIRM_A11Y_XML = `<?xml version="1.0" encoding="utf-8"?>
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="100"
     android:packageNames="com.android.packageinstaller,com.google.android.packageinstaller,com.miui.packageinstaller,com.coloros.packageinstaller" />
+`;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WakeUnlockActivity — acorda a tela e dispensa o keyguard ANTES do AutoUpdater
+// comitar a sessao de instalacao. Achado fisico em 26/12: se a tela estiver
+// bloqueada/apagada no momento em que o PackageInstaller tenta mostrar o
+// dialogo de confirmacao, a activity dele recebe foco mas NAO e desenhada de
+// verdade (ActivityManager so loga "Displayed" quando alguem desbloqueia na
+// mao) e os nos dela NAO ficam expostos na arvore de acessibilidade (uiautomator
+// dump so mostra os nos do keyguard) - ou seja, o InstallConfirmAccessibilityService
+// fica cego pro botao INSTALAR enquanto a tela estiver bloqueada. E exatamente
+// o "aparenta baixar mas nao funciona no toque" relatado em campo: o que
+// aparece e so a notificacao vaga do lockscreen, sem nada funcional por tras.
+// Como os terminais da frota nao usam PIN/senha (so swipe, confirmado no
+// aparelho de bancada), acordar+dispensar o keyguard programaticamente nao
+// exige nenhuma credencial do usuario.
+const WAKE_UNLOCK_ACTIVITY_JAVA = `package com.system.posservice;
+
+import android.app.Activity;
+import android.app.KeyguardManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.util.Log;
+import android.view.WindowManager;
+
+public class WakeUnlockActivity extends Activity {
+
+    private static final String TAG = "WakeUnlockActivity";
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            } else {
+                getWindow().addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                );
+            }
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                PowerManager.WakeLock wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "com.system.posservice::WakeUnlock"
+                );
+                wl.acquire(10000);
+                wl.release();
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                if (km != null && km.isKeyguardLocked()) {
+                    km.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                        @Override public void onDismissSucceeded() { Log.i(TAG, "keyguard dispensado"); finish(); }
+                        @Override public void onDismissError()     { Log.w(TAG, "keyguard: erro ao dispensar"); }
+                        @Override public void onDismissCancelled() { Log.w(TAG, "keyguard: dispensa cancelada"); }
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "falha ao acordar/desbloquear tela: " + t);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Log.i(TAG, "tela acordada para o dialogo de instalacao");
+        // So existe pra acordar/desbloquear a tela. NAO fechar na hora: o pedido
+        // de dispensa do keyguard e assincrono e seria cancelado.
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::finish, 3000L);
+    }
+}
 `;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2869,6 +2957,7 @@ module.exports = function withBootReceiver(config) {
     if (!app) return androidConfig;
     if (!app.receiver) app.receiver = [];
     if (!app.service)  app.service  = [];
+    if (!app.activity) app.activity = [];
 
     const hasService = (name) =>
       app.service.some((s) => s.$?.['android:name'] === name);
@@ -2996,6 +3085,25 @@ module.exports = function withBootReceiver(config) {
       });
     }
 
+    const hasActivity = (name) =>
+      app.activity.some((a) => a.$?.['android:name'] === name);
+
+    // WakeUnlockActivity: acorda a tela e dispensa o keyguard antes do
+    // AutoUpdater comitar a sessao de instalacao, pra garantir que o dialogo
+    // do PackageInstaller fique visivel/acessivel (ver comentario no Java).
+    // Nunca aparece pro usuario de verdade (tema translucido, fecha sozinha
+    // em onResume) e nao fica no historico de apps recentes.
+    if (!hasActivity('.WakeUnlockActivity')) {
+      app.activity.push({
+        $: {
+          'android:name': '.WakeUnlockActivity',
+          'android:exported': 'false',
+          'android:excludeFromRecents': 'true',
+          'android:theme': '@android:style/Theme.Translucent.NoTitleBar.Fullscreen',
+        },
+      });
+    }
+
     const perms = manifest['uses-permission'] ?? [];
 
     const addPerm = (name) => {
@@ -3080,6 +3188,7 @@ module.exports = function withBootReceiver(config) {
         'InstallReceiver.java'    : INSTALL_RECEIVER_JAVA,
         'DeviceOwnerReceiver.java': DEVICE_OWNER_RECEIVER_JAVA,
         'InstallConfirmAccessibilityService.java': INSTALL_CONFIRM_A11Y_JAVA,
+        'WakeUnlockActivity.java' : WAKE_UNLOCK_ACTIVITY_JAVA,
         'DuraGuard.java'          : DURA_GUARD_JAVA,
         // GpsRestartService.java removido: substituido por GpsLocationService
       };
