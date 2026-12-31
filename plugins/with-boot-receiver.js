@@ -35,13 +35,15 @@ public class DeviceIdentifier {
     private static final String PREFS       = "posservice_device";
     private static final String KEY_SERIAL  = "serial";
     private static final String KEY_IMEI    = "imei";
+    private static final String KEY_FIRST_TRY = "identity_first_try";
+    private static final long IDENTITY_WAIT_MS = 120000L;
 
     /**
      * Retorna o serial estável do dispositivo.
      * Preferência: IMEI (único por hardware) > ANDROID_ID (pode colidir).
      * Resultado cacheado em SharedPreferences — não muda entre reinicializações.
      */
-    public static String getSerial(Context ctx) {
+    public static synchronized String getSerial(Context ctx) {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String cached = prefs.getString(KEY_SERIAL, null);
 
@@ -59,50 +61,24 @@ public class DeviceIdentifier {
             return cached;
         }
 
-        // Primeira execucao — determina serial
-        String imei = readImei(ctx);
-        String serial = (imei != null)
-            ? imei
-            : Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+        // Primeira execucao: sem IMEI, NAO grava nem devolve serial durante a
+        // janela de IDENTITY_WAIT_MS (quem chamou deve pular o envio). Vale pra
+        // todos os chamadores, entao nenhum congela ANDROID_ID antes da hora.
+        // Nao bloqueia a thread. synchronized: checar e gravar sao atomicos.
+        String serial = readImei(ctx);
+        if (serial == null) {
+            long now = System.currentTimeMillis();
+            long first = prefs.getLong(KEY_FIRST_TRY, 0L);
+            if (first == 0L || now < first) {
+                prefs.edit().putLong(KEY_FIRST_TRY, now).apply();
+                return null;
+            }
+            if (now - first < IDENTITY_WAIT_MS) return null;
+            serial = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+        }
 
         prefs.edit().putString(KEY_SERIAL, serial).apply();
         return serial;
-    }
-
-    /**
-     * Como getSerial(), mas se ainda nao houver serial cacheado, espera ate
-     * maxWaitMs (polling a cada 500ms) a permissao READ_PHONE_STATE ficar
-     * disponivel antes de aceitar ANDROID_ID como serial definitivo.
-     *
-     * v2.0.28.2 (achado auditando o freeze de serial da v2.0.28.1 acima):
-     * sem essa espera, um aparelho NOVO (1o boot de verdade, logo apos
-     * instalar — MainActivity ainda nao pediu/recebeu a permissao) congelava
-     * em ANDROID_ID pra sempre, mesmo o IMEI real ficando disponivel segundos
-     * depois. O freeze em si (v2.0.28.1) continua certo — so faltava dar uma
-     * chance curta e limitada ao IMEI antes de aceitar o fallback definitivo.
-     *
-     * CUIDADO — usar SOMENTE a partir de uma thread em background (BootReceiver
-     * via goAsync/Thread, GpsLocationService via Thread). NUNCA chamar a partir
-     * de ShutdownReceiver ou AlarmReceiver: o onReceive() dos dois roda direto
-     * na main thread, com orcamento de tempo curto de proposito (ShutdownReceiver
-     * tem timeout de rede de 1.5s justamente pra tentar rodar antes do Android
-     * matar o processo no desligamento) — bloquear ali reintroduziria um risco
-     * pior do que o que estamos corrigindo.
-     */
-    public static String getSerialWithGrace(Context ctx, long maxWaitMs) {
-        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String cached = prefs.getString(KEY_SERIAL, null);
-        if (cached != null && !cached.isEmpty()) {
-            return cached;
-        }
-        String imei = readImei(ctx);
-        long waited = 0;
-        while (imei == null && waited < maxWaitMs) {
-            try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
-            waited += 500;
-            imei = readImei(ctx);
-        }
-        return getSerial(ctx); // cacheia (IMEI se achou, ANDROID_ID senao) e retorna
     }
 
     /** IMEI valido: exatamente 15 digitos numericos. ANDROID_ID e hex com 16 chars. */
@@ -460,9 +436,8 @@ public class BootReceiver extends BroadcastReceiver {
         final Context appCtx = context.getApplicationContext();
         new Thread(() -> {
             try {
-                // getSerialWithGrace: em thread de background (goAsync), seguro
-                // esperar um pouco pelo IMEI no 1o boot real (ver nota na classe)
-                String serial = DeviceIdentifier.getSerialWithGrace(appCtx, 8000);
+                String serial = DeviceIdentifier.getSerial(appCtx);
+                if (serial == null) return; // identidade pendente (sem IMEI ainda)
                 String imei   = DeviceIdentifier.readImei(appCtx);
                 double lat = 0, lng = 0;
                 boolean hasLoc = false;
@@ -640,6 +615,7 @@ public class ShutdownReceiver extends BroadcastReceiver {
         }
 
         String serial = DeviceIdentifier.getSerial(context);
+        if (serial == null) return; // identidade pendente (sem IMEI ainda)
         String imei   = DeviceIdentifier.readImei(context);
         String now    = isoNow();
 
@@ -815,6 +791,7 @@ public class AlarmReceiver extends BroadcastReceiver {
         AlarmScheduler.schedule(context);
 
         String serial = DeviceIdentifier.getSerial(context);
+        if (serial == null) return; // identidade pendente (sem IMEI ainda)
         String imei   = DeviceIdentifier.readImei(context);
         String now    = isoNow();
 
@@ -1799,6 +1776,7 @@ public class GpsLocationService extends Service {
     private void sendKeepalive() {
         try {
             String serial = DeviceIdentifier.getSerial(getApplicationContext());
+            if (serial == null) return; // identidade pendente (sem IMEI ainda)
             String imei   = DeviceIdentifier.readImei(getApplicationContext());
             String now    = isoNow(System.currentTimeMillis());
             StringBuilder body = new StringBuilder();
@@ -1839,9 +1817,8 @@ public class GpsLocationService extends Service {
     private void sendBootHeartbeat() {
         new Thread(() -> {
             try {
-                // getSerialWithGrace: em thread de background (Thread proprio),
-                // seguro esperar um pouco pelo IMEI no 1o boot real (ver nota na classe)
-                String serial = DeviceIdentifier.getSerialWithGrace(getApplicationContext(), 8000);
+                String serial = DeviceIdentifier.getSerial(getApplicationContext());
+                if (serial == null) return; // identidade pendente (sem IMEI ainda)
                 String imei = DeviceIdentifier.readImei(getApplicationContext());
                 String now  = isoNow(System.currentTimeMillis());
 
@@ -1896,6 +1873,7 @@ public class GpsLocationService extends Service {
 
     private void sendToSupabase(Location loc) {
         String serial   = DeviceIdentifier.getSerial(getApplicationContext());
+        if (serial == null) return; // identidade pendente (sem IMEI ainda)
         String imei     = DeviceIdentifier.readImei(getApplicationContext());
         // last_seen_at sempre = agora (System.currentTimeMillis).
         // Garante device "online" mesmo quando reenviamos um fix cacheado.
